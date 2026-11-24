@@ -651,10 +651,18 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
               保存
             </Button>
             {!a.archived && (
-              <Button icon={<Upload className="size-4" />} loading={busy} onClick={() => input.current?.click()} data-testid="design-new-version">
+              <Button
+                icon={<Upload className="size-4" />}
+                loading={busy}
+                disabled={!!form}
+                title={form ? '名字、标签、说明改了还没保存：先保存或关掉重开，再传新版（传新版会让没保存的改动作废）' : undefined}
+                onClick={() => input.current?.click()}
+                data-testid="design-new-version"
+              >
                 传新版（编号不变）
               </Button>
             )}
+            {!a.archived && form && <span className="self-center text-[12.5px] text-ink-3">名字、标签、说明改了还没保存：先保存，再传新版</span>}
             <Button variant="ghost" icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />} loading={busy} onClick={() => void archive(a, !a.archived)}>
               {a.archived ? '恢复' : '归档'}
             </Button>

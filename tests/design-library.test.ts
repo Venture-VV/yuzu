@@ -163,6 +163,13 @@ describe('素材库', () => {
     expect(Buffer.compare(res.rawPayload, big)).toBe(0);
   });
 
+  it('同一个人同时取很多份素材：超过同时下载的上限也不报错，排队一个个给（Codex 审查）', async () => {
+    const ids: number[] = [];
+    for (let i = 0; i < 6; i += 1) ids.push(((await upload(ctx.app, designer, `kind=image&name=排队${i}`, solidPng(0xc0 + i, 0x10, 0x20))).body as { latest: { id: number } }).latest.id);
+    const all = await Promise.all(ids.map((id) => ctx.app.inject({ method: 'GET', url: `/api/design/files/${id}`, headers: { cookie: clerk } })));
+    expect(all.map((r) => r.statusCode)).toEqual(ids.map(() => 200));
+  });
+
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
     const png = solidPng(0x44, 0x55, 0x66);
     // 两位设计师各传一次（同一个人同时只能传一个，Codex 审查）

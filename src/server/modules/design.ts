@@ -260,6 +260,10 @@ const DOWNLOAD_SLOTS = 24;
 const DOWNLOAD_PER_STAFF = 4;
 const DOWNLOAD_CHUNK = 1024 * 1024;
 const downloading = new Map<string, number>();
+/** 排队等占位的下载（先来后到）；等太久的 429 */
+const DOWNLOAD_WAIT_MS = 20_000;
+const DOWNLOAD_QUEUE_PER_STAFF = 60;
+const waiting: { reqId: string; staffId: number; ready: () => boolean; resolve: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
 
 /** 按段读一份素材文件（版本只追加、内容不变，分几次读不会读到两样的） */
 async function* fileChunks(db: Db, id: number, size: number): AsyncGenerator<Buffer> {
@@ -568,14 +572,49 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   app.get('/api/design/current', { preHandler: sessionOnly }, async () => currentSlots(sql));
   // 下载（Codex 安全审查）：先核对登录与占位（全店同时 DOWNLOAD_SLOTS 个、同一个人 DOWNLOAD_PER_STAFF 个，超出 429 不读文件），
   // 文件按 1MB 一段从数据库读出来边读边送，不整份读进内存——一个人开一堆慢连接也只占几 MB
+  // 占位满了不马上拒绝，先排队等（Codex 审查：素材库一页十几张预览、字体样张同时取，浏览器不会自己重试）；
+  // 排队的请求不读文件、不占内存，等到占位再读；等太久（DOWNLOAD_WAIT_MS）或同一个人排了太多（DOWNLOAD_QUEUE_PER_STAFF）才 429
   const takeDownload = async (req: FastifyRequest, reply: FastifyReply) => {
     await sessionOnly.call(app, req, reply);
-    const mine = [...downloading.values()].filter((x) => x === req.actor.id).length;
-    if (mine >= DOWNLOAD_PER_STAFF || downloading.size >= DOWNLOAD_SLOTS) throw new AppError(429, 'DESIGN_DOWNLOAD_BUSY', '正在取的素材文件太多，稍后再试');
-    downloading.set(req.id, req.actor.id);
+    const staffId = req.actor.id;
+    const free = () => downloading.size < DOWNLOAD_SLOTS && [...downloading.values()].filter((x) => x === staffId).length < DOWNLOAD_PER_STAFF;
+    if (!free()) {
+      if (waiting.filter((w) => w.staffId === staffId).length >= DOWNLOAD_QUEUE_PER_STAFF) throw new AppError(429, 'DESIGN_DOWNLOAD_BUSY', '正在取的素材文件太多，稍后再试');
+      await new Promise<void>((resolve, reject) => {
+        const w = {
+          reqId: req.id,
+          staffId,
+          ready: free,
+          resolve,
+          timer: setTimeout(() => {
+            waiting.splice(waiting.indexOf(w), 1);
+            reject(new AppError(429, 'DESIGN_DOWNLOAD_BUSY', '正在取的素材文件太多，稍后再试'));
+          }, DOWNLOAD_WAIT_MS),
+        };
+        waiting.push(w);
+        reply.raw.once('close', () => {
+          const i = waiting.indexOf(w);
+          if (i >= 0) {
+            waiting.splice(i, 1);
+            clearTimeout(w.timer);
+            reject(new AppError(499, 'CLIENT_CLOSED', '请求已取消'));
+          }
+        });
+      });
+    }
+    if (!downloading.has(req.id)) downloading.set(req.id, staffId);
   };
   const releaseDownload = async (req: FastifyRequest) => {
-    downloading.delete(req.id);
+    if (!downloading.delete(req.id)) return;
+    // 放掉一个占位：排队里第一个能进的进来（按先来后到）
+    const next = waiting.find((w) => w.ready());
+    if (next) {
+      waiting.splice(waiting.indexOf(next), 1);
+      clearTimeout(next.timer);
+      // 先替它占上，免得紧接着另一个放掉的又放进来一个，超过上限
+      downloading.set(next.reqId, next.staffId);
+      next.resolve();
+    }
   };
   app.get('/api/design/files/:id', { onRequest: takeDownload, onResponse: releaseDownload, onRequestAbort: releaseDownload }, async (req, reply) => {
     const id = parse(idParam, req.params).id;
