@@ -14,6 +14,11 @@ export const DESIGN_LIMITS: Record<DesignAssetKind, { maxBytes: number; formats:
 export const DESIGN_TOTAL_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /** 素材库一共能有多少个版本（Codex 安全审查：只限字节的话，几十字节的小文件可以存上亿条，每条都有素材、版本、日志行） */
 export const DESIGN_TOTAL_MAX_VERSIONS = 20_000;
+/**
+ * 每人一共能占多少（这个人传的所有版本，归档的也算；Codex 安全审查）：总量的四分之一，一个人传满了别人照样能传。
+ * 素材只追加、没有删除的办法，腾空间（永久删旧版本）待店主定（docs/BOARDS.md 第 4 节）
+ */
+export const DESIGN_STAFF_MAX_BYTES = 512 * 1024 * 1024;
 /** 每人每 24 小时最多存多少个新版本（重传同一个文件不算；设计师正常一天用不到这么多） */
 export const DESIGN_DAILY_VERSIONS_PER_STAFF = 300;
 

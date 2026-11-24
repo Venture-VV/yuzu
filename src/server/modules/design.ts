@@ -15,6 +15,7 @@ import {
   DESIGN_SLOT_KEYS,
   DESIGN_SLOTS,
   DESIGN_DAILY_VERSIONS_PER_STAFF,
+  DESIGN_STAFF_MAX_BYTES,
   DESIGN_TOTAL_MAX_BYTES,
   DESIGN_TOTAL_MAX_VERSIONS,
   type DesignAsset,
@@ -352,7 +353,7 @@ const UploadQuery = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
-const QUOTA_DEFAULTS = { bytes: DESIGN_TOTAL_MAX_BYTES, versions: DESIGN_TOTAL_MAX_VERSIONS, perStaffDay: DESIGN_DAILY_VERSIONS_PER_STAFF };
+const QUOTA_DEFAULTS = { bytes: DESIGN_TOTAL_MAX_BYTES, versions: DESIGN_TOTAL_MAX_VERSIONS, perStaffDay: DESIGN_DAILY_VERSIONS_PER_STAFF, perStaffBytes: DESIGN_STAFF_MAX_BYTES };
 let quota = { ...QUOTA_DEFAULTS };
 /** 只给用例：把总量、版本数、每人每天的上限调小，核对超限的拒绝（不用真的存 2GB） */
 export function setDesignQuotaForTest(limits: number | Partial<typeof QUOTA_DEFAULTS> | null) {
@@ -361,16 +362,25 @@ export function setDesignQuotaForTest(limits: number | Partial<typeof QUOTA_DEFA
 
 /**
  * 存之前核对总量（素材库的总量咨询锁 design_quota：几次上传的核对与写入排队，不会两个一起钻过上限）：
- * 总字节、总版本数、这个人 24 小时内新存的版本数（Codex 安全审查：只限字节时小文件能存上亿条）
+ * 总字节、总版本数、这个人 24 小时内新存的版本数、这个人一共占的字节（Codex 安全审查：只限字节时小文件能存上亿条；一个人不能占满全库）
  */
 async function assertQuota(tx: Tx, bytes: number, staffId: number) {
   await tx`SELECT pg_advisory_xact_lock(hashtext('design_quota'))`;
-  const [row] = await tx<{ used: string; versions: number; mine: number }[]>`
+  const [row] = await tx<{ used: string; versions: number; mine: number; mineBytes: string }[]>`
     SELECT coalesce(sum(size_bytes), 0)::text AS used, count(*)::int AS versions,
-           count(*) FILTER (WHERE created_by = ${staffId} AND created_at > now() - interval '24 hours')::int AS mine
+           count(*) FILTER (WHERE created_by = ${staffId} AND created_at > now() - interval '24 hours')::int AS mine,
+           coalesce(sum(size_bytes) FILTER (WHERE created_by = ${staffId}), 0)::text AS mine_bytes
     FROM design_asset_versions`;
   if (row!.versions + 1 > quota.versions) throw new AppError(413, 'DESIGN_QUOTA', `素材库已有 ${row!.versions} 个版本，到了 ${quota.versions} 个的上限，请找店主处理`);
   if (row!.mine + 1 > quota.perStaffDay) throw new AppError(429, 'DESIGN_DAILY_LIMIT', `你 24 小时内已存了 ${row!.mine} 个版本，每人每天最多 ${quota.perStaffDay} 个，明天再传或找店主处理`);
+  const mineBytes = Number(row!.mineBytes);
+  if (mineBytes + bytes > quota.perStaffBytes) {
+    throw new AppError(
+      413,
+      'DESIGN_STAFF_QUOTA',
+      `你传的素材已占 ${(mineBytes / 1024 / 1024).toFixed(0)}MB，每人最多 ${(quota.perStaffBytes / 1024 / 1024).toFixed(0)}MB（一个人传满了别人照样能传），请找店主处理`,
+    );
+  }
   const quotaBytes = quota.bytes;
   const used = Number(row!.used);
   if (used + bytes > quotaBytes) {

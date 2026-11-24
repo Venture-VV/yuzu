@@ -174,6 +174,16 @@ describe('素材库', () => {
     } finally {
       setDesignQuotaForTest(null);
     }
+    // 每人一共能占的字节：设计师二已传的加上这一张超了就拒绝，别人照样能传（Codex 安全审查）
+    const [{ mineBytes }] = (await ctx.sql<{ mineBytes: string }[]>`
+      SELECT coalesce(sum(v.size_bytes), 0)::text AS mine_bytes FROM design_asset_versions v JOIN staff s ON s.id = v.created_by WHERE s.username = 'artist2'`) as unknown as [{ mineBytes: string }];
+    setDesignQuotaForTest({ perStaffBytes: Number(mineBytes) + 10 });
+    try {
+      const over = await upload(ctx.app, designer2, 'kind=image&name=个人超额', solidPng(0x99, 0x9a, 0x9b));
+      expect([over.status, over.body.error.code]).toEqual([413, 'DESIGN_STAFF_QUOTA']);
+    } finally {
+      setDesignQuotaForTest(null);
+    }
     // 只有文件头的「视频」「字体」不收：要像个能播的视频、完整的字体
     const headOnly = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(1, 0)]);
     expect((await upload(ctx.app, designer, 'kind=video&name=空壳', headOnly)).body.error.code).toBe('DESIGN_TYPE');
