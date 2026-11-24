@@ -118,6 +118,11 @@ describe('素材库', () => {
     expect(retry.status).toBe(201);
     expect(retry.body.latest).toMatchObject({ id: b.latest.id, versionNo: b.latest.versionNo });
     expect(retry.body.versions).toHaveLength(3);
+    // 旧文件要再用：直接把那一版换上（页面「选更早的版本」），不用重传
+    const cur = ((await api(ctx.app, clerk, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner'] ?? null;
+    expect((await assign(designer, 'portal.banner', a.latest.id, cur)).status).toBe(200);
+    expect((await api(ctx.app, clerk, 'GET', '/api/design/current')).body['portal.banner']).toBe(a.latest.id);
+    expect((await assign(designer, 'portal.banner', null, a.latest.id)).status).toBe(200);
   });
 
   it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {

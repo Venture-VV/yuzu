@@ -311,11 +311,45 @@ function PickDialog({ slot, onClose, onPick }: { slot: DesignSlotState; onClose:
                   {a.name} <span className="font-normal text-ink-3">第 {a.latest.versionNo} 版</span>
                 </span>
               </button>
+              {a.versionCount > 1 && <OlderVersions asset={a} currentVersionId={slot.current?.versionId ?? null} onPick={onPick} />}
             </li>
           ))}
         </ul>
       )}
     </Dialog>
+  );
+}
+
+/** 素材的旧版本也能换上（Codex 审查）：版本只追加、都留着，传过的旧文件不用重传，在这里直接选 */
+function OlderVersions({ asset, currentVersionId, onPick }: { asset: DesignAsset; currentVersionId: number | null; onPick: (versionId: number) => void }) {
+  const [open, setOpen] = useState(false);
+  const q = useQuery({ queryKey: ['design', 'asset', asset.id], queryFn: () => api.get<DesignAssetDetail>(`/api/design/assets/${asset.id}`), enabled: open });
+  if (!open) {
+    return (
+      <button type="button" className="tap mt-1 text-[12.5px] text-pine underline" onClick={() => setOpen(true)} data-testid={`design-pick-older-${asset.id}`}>
+        选更早的版本（共 {asset.versionCount} 版）
+      </button>
+    );
+  }
+  if (q.isPending) return <Skeleton className="mt-1 h-8" />;
+  if (q.error) return <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
+  return (
+    <ul className="mt-1 space-y-1 text-[12.5px]">
+      {q.data.versions
+        .filter((v) => v.id !== asset.latest.id)
+        .map((v) => (
+          <li key={v.id}>
+            <button
+              type="button"
+              className={cn('tap w-full rounded border px-2 py-1 text-left hover:border-pine', currentVersionId === v.id ? 'border-pine' : 'border-line')}
+              onClick={() => onPick(v.id)}
+              data-testid={`design-pick-version-${v.id}`}
+            >
+              第 {v.versionNo} 版 <span className="text-ink-3">· {formatDateTime(v.createdAt)}</span>
+            </button>
+          </li>
+        ))}
+    </ul>
   );
 }
 

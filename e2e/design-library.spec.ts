@@ -38,7 +38,21 @@ test.describe('Design 素材库', () => {
 
     await page.getByTestId('design-slot-change-portal.banner').click();
     await page.getByTestId(`design-pick-${asset.id}`).click();
-    await expect(page.getByTestId('design-slot-current-portal.banner')).toContainText(name);
+    await expect(page.getByTestId('design-slot-current-portal.banner')).toContainText(`${name}（第 1 版）`);
+
+    // 加了一版以后，旧的第 1 版也能直接换上（选更早的版本）
+    const v2 = await page.request.post(`/api/design/upload?kind=image&assetId=${asset.id}`, {
+      headers: { 'content-type': 'application/octet-stream' },
+      data: solidPng((stamp + 1) % 256, (stamp >> 8) % 256, (stamp >> 16) % 256),
+    });
+    expect(v2.status()).toBe(201);
+    const v1Id = ((await v2.json()) as { versions: { id: number; versionNo: number }[] }).versions.find((v) => v.versionNo === 1)!.id;
+    await page.getByTestId('design-slot-none-portal.banner').click();
+    await expect(page.getByTestId('design-slot-current-portal.banner')).toContainText('不用素材');
+    await page.getByTestId('design-slot-change-portal.banner').click();
+    await page.getByTestId(`design-pick-older-${asset.id}`).click();
+    await page.getByTestId(`design-pick-version-${v1Id}`).click();
+    await expect(page.getByTestId('design-slot-current-portal.banner')).toContainText(`${name}（第 1 版）`);
 
     await page.goto('/');
     await expect(page.getByTestId('portal-banner')).toBeVisible();
