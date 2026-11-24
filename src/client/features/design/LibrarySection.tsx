@@ -536,15 +536,24 @@ function AssetsPane() {
   );
 }
 
+interface MetaForm {
+  name: string;
+  tags: string;
+  note: string;
+  /** 开始改时这份素材的修改时间 */
+  base: string;
+}
+
 function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const q = useQuery({ queryKey: ['design', 'asset', id], queryFn: () => api.get<DesignAssetDetail>(`/api/design/assets/${id}`) });
-  const [form, setForm] = useState<{ name: string; tags: string; note: string } | null>(null);
+  /** 正在改的内容，连同开始改时看到的修改时间（base，Codex 审查）：后台刷新拿到别人的新修改时间也不换掉它，保存时拿 base 去核对，别人改过就拒绝 */
+  const [form, setForm] = useState<MetaForm | null>(null);
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const a = q.data;
-  const f = form ?? (a ? { name: a.name, tags: a.tags.join('，'), note: a.note } : null);
+  const f = form ?? (a ? { name: a.name, tags: a.tags.join('，'), note: a.note, base: a.updatedAt } : null);
   const refresh = () => void qc.invalidateQueries({ queryKey: ['design'] });
   // 归档 / 恢复带页面看到的修改时间（服务端对不上拒绝 ASSET_CHANGED）：没成或结果不确定时查回这份素材——
   // 已经是想要的样子就算成了（原请求生效过），不是就照现在的样子显示、再选；原请求晚到也不会盖掉之后的改动
@@ -564,9 +573,10 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
       refresh();
     }
   };
-  // 改名字、标签、说明同样带页面看到的修改时间（Codex 审查）：没成或结果不确定时查回——已经是填的样子就算成了；
-  // 不是就留着填的内容、提示刷新过，再点保存用新的修改时间；晚到的原请求遇到之后的修改会被拒绝，不会盖掉
-  const saveMeta = async (asset: DesignAssetDetail, form: { name: string; tags: string; note: string }) => {
+  // 改名字、标签、说明带开始改时看到的修改时间（Codex 审查）：没成或结果不确定时查回——已经是填的样子就算成了；
+  // 别人在这之后改过（ASSET_CHANGED）：丢掉这边的草稿、显示别人改后的样子，看过再改；
+  // 结果不确定、也查不出已保存：草稿与原来的修改时间都留着，原样再点保存（同一个修改时间最多生效一次）
+  const saveMeta = async (asset: DesignAssetDetail, form: MetaForm) => {
     const body = {
       name: form.name.trim(),
       tags: form.tags
@@ -578,7 +588,7 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
     };
     setBusy(true);
     try {
-      await api.put(`/api/design/assets/${asset.id}`, { ...body, expectedUpdatedAt: asset.updatedAt });
+      await api.put(`/api/design/assets/${asset.id}`, { ...body, expectedUpdatedAt: form.base });
       toast({ tone: 'success', title: '已保存' });
       setForm(null);
     } catch (e) {
@@ -586,7 +596,10 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
       if (now && now.name === body.name && now.note === body.note && now.tags.join('\n') === body.tags.join('\n')) {
         toast({ tone: 'success', title: '已保存' });
         setForm(null);
-      } else if (now) toast({ tone: 'error', title: errorMessage(e), body: '已取回现在的样子；填的内容还留着，核对后再点保存' });
+      } else if (e instanceof ApiError && e.code === 'ASSET_CHANGED') {
+        setForm(null);
+        toast({ tone: 'error', title: '别人刚改过这份素材', body: '已换成别人改后的样子，看过再改；你填的没有保存' });
+      } else if (now) toast({ tone: 'error', title: errorMessage(e), body: '还没保存上；填的内容还留着，可以原样再点保存' });
       else toast({ tone: 'error', title: errorMessage(e), body: '查不到现在的样子：稍后再看是否已保存，再决定要不要重做' });
     } finally {
       setBusy(false);
