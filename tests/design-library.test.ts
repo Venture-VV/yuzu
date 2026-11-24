@@ -108,6 +108,18 @@ describe('素材库', () => {
     expect(a.body.id).toBe(b.body.id);
   });
 
+  it('加新版重传：A 传成功没收到回复、别人接着传了 B，再重传 A 不另加一版，B 还是最新（Codex 审查）', async () => {
+    const first = (await upload(ctx.app, designer, 'kind=image&name=重传', solidPng(0x70, 0x10, 0x10))).body as { id: number };
+    const fileA = solidPng(0x70, 0x20, 0x20);
+    const a = (await upload(ctx.app, designer, `kind=image&assetId=${first.id}`, fileA)).body as { latest: { id: number; versionNo: number } };
+    const b = (await upload(ctx.app, designer, `kind=image&assetId=${first.id}`, solidPng(0x70, 0x30, 0x30))).body as { latest: { id: number; versionNo: number } };
+    expect(b.latest.versionNo).toBe(a.latest.versionNo + 1);
+    const retry = await upload(ctx.app, designer, `kind=image&assetId=${first.id}`, fileA);
+    expect(retry.status).toBe(201);
+    expect(retry.body.latest).toMatchObject({ id: b.latest.id, versionNo: b.latest.versionNo });
+    expect(retry.body.versions).toHaveLength(3);
+  });
+
   it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {
     const font = ((await api(ctx.app, designer, 'GET', '/api/design/assets?kind=font')).body as { latest: { id: number } }[])[0]!;
     expect((await assign(designer, 'emenu.font.en', font.latest.id, null)).status).toBe(200);

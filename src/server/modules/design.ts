@@ -261,9 +261,11 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
       if (!a) throw notFound('素材不存在');
       if (a.kind !== q.kind) throw unprocessable('DESIGN_KIND_MISMATCH', `这份素材是${DESIGN_KIND_LABELS[a.kind]}，不能换成${DESIGN_KIND_LABELS[q.kind]}`);
       if (a.archivedAt) throw unprocessable('DESIGN_ARCHIVED', '素材已归档，先恢复再加新版');
-      const [last] = await tx<{ versionNo: number; sha256: string }[]>`SELECT version_no, sha256 FROM design_asset_versions WHERE asset_id = ${q.assetId} ORDER BY version_no DESC LIMIT 1`;
-      // 同一个文件重复传：不另加一版
-      if (last?.sha256 === file.sha256) return q.assetId;
+      // 这份素材任何一版已经是这个文件：不另加一版（Codex 审查）。只比最新一版的话，A 传成功但没收到回复、别人接着传了 B，
+      // 再重传 A 会多出一版、把 B 压下去；旧文件要再用，在「用途」里直接选那一版
+      const [same] = await tx<{ id: number }[]>`SELECT id FROM design_asset_versions WHERE asset_id = ${q.assetId} AND sha256 = ${file.sha256} LIMIT 1`;
+      if (same) return q.assetId;
+      const [last] = await tx<{ versionNo: number }[]>`SELECT version_no FROM design_asset_versions WHERE asset_id = ${q.assetId} ORDER BY version_no DESC LIMIT 1`;
       id = q.assetId;
       await tx`
         INSERT INTO design_asset_versions (asset_id, version_no, sha256, mime, size_bytes, data, width, height, font_family, created_by)
