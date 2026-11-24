@@ -10,11 +10,19 @@ import { useLivePoll } from './livePoll';
 export const designCurrentKey = ['design', 'current'] as const;
 const REFRESH_MS = 60_000;
 
-/** 这个用途现在用的文件地址（没设、没取回来为空） */
-export function useDesignSlot(slot: DesignSlot): string | null {
+/**
+ * 这个用途现在用哪一版：版本编号；没设、取不回来为 null；第一次还在取为 undefined（平板菜单字体等它定下来再取，免得先取一遍目录里的再换）
+ */
+export function useDesignSlotVersion(slot: DesignSlot): number | null | undefined {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: designCurrentKey, queryFn: () => api.get<DesignCurrent>('/api/design/current'), staleTime: REFRESH_MS, retry: false });
   useLivePoll(() => qc.invalidateQueries({ queryKey: designCurrentKey }), [qc], { intervalMs: REFRESH_MS });
-  const id = q.data?.[slot] ?? null;
+  if (q.isPending) return undefined;
+  return q.data?.[slot] ?? null;
+}
+
+/** 这个用途现在用的文件地址（没设、没取回来为空） */
+export function useDesignSlot(slot: DesignSlot): string | null {
+  const id = useDesignSlotVersion(slot);
   return id ? designFileUrl(id) : null;
 }
