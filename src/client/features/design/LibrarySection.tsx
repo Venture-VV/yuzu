@@ -635,17 +635,20 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
               在用的素材不能归档；要换在「用途」页签里换。
             </Notice>
           )}
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="名字" htmlFor="design-name">
-              <Input id="design-name" value={f.name} onChange={(e) => setForm({ ...f, name: e.target.value })} />
+          {/* 保存中不能再改（Codex 审查）：保存成功会清掉草稿，保存中途改的会被丢 */}
+          <fieldset disabled={busy} className="grid min-w-0 gap-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="名字" htmlFor="design-name">
+                <Input id="design-name" value={f.name} onChange={(e) => setForm({ ...f, name: e.target.value })} />
+              </Field>
+              <Field label="标签" htmlFor="design-tags" hint="用逗号隔开，最多 10 个">
+                <Input id="design-tags" value={f.tags} onChange={(e) => setForm({ ...f, tags: e.target.value })} />
+              </Field>
+            </div>
+            <Field label={a.kind === 'font' ? '授权说明' : '说明'} htmlFor="design-note">
+              <Textarea id="design-note" rows={2} value={f.note} onChange={(e) => setForm({ ...f, note: e.target.value })} />
             </Field>
-            <Field label="标签" htmlFor="design-tags" hint="用逗号隔开，最多 10 个">
-              <Input id="design-tags" value={f.tags} onChange={(e) => setForm({ ...f, tags: e.target.value })} />
-            </Field>
-          </div>
-          <Field label={a.kind === 'font' ? '授权说明' : '说明'} htmlFor="design-note">
-            <Textarea id="design-note" rows={2} value={f.note} onChange={(e) => setForm({ ...f, note: e.target.value })} />
-          </Field>
+          </fieldset>
           <div className="flex flex-wrap gap-2">
             <Button variant="primary" loading={busy} disabled={!form} onClick={() => void saveMeta(a, f)}>
               保存
