@@ -90,4 +90,35 @@ test.describe('Design 素材库', () => {
     await page.clock.fastForward(61_000);
     await expect(page.getByTestId('portal-banner')).toHaveCount(0);
   });
+  test('两个窗口：一个窗口作废了待确认的一笔、又记下另一笔，另一个窗口跟着换，不会拿旧的一笔重提盖掉（Codex 审查）', async ({ page, context }) => {
+    await login(page);
+    const me = (await (await page.request.get('/api/auth/me')).json()) as { store: { id: number; name: string } };
+    const cur = ((await (await page.request.get('/api/design/current')).json()) as Record<string, number | null>)['portal.banner'] ?? null;
+    const record = (opKey: string) => ({
+      slot: 'portal.banner',
+      storeName: me.store.name,
+      body: { versionId: null, fromVersionId: cur, opKey, reason: 'E2E 两个窗口', storeId: me.store.id },
+    });
+    const x = crypto.randomUUID();
+    const y = crypto.randomUUID();
+    await page.goto('/admin/design/library');
+    await page.evaluate((r) => localStorage.setItem('yuzu.design.pendingAssign', JSON.stringify(r)), record(x));
+    await page.reload();
+    const tabB = await context.newPage();
+    await tabB.goto('/admin/design/library');
+    await expect(page.getByTestId('design-assign-op')).toHaveAttribute('data-op', x);
+    await expect(tabB.getByTestId('design-assign-op')).toHaveAttribute('data-op', x);
+    // B 作废 X：A 跟着没有了
+    await tabB.getByTestId('design-assign-abandon').click();
+    await expect(tabB.getByTestId('design-assign-pending')).toHaveCount(0);
+    await expect(page.getByTestId('design-assign-pending')).toHaveCount(0);
+    // B 又记下一笔 Y（模拟没收到结果）：A 显示的也是 Y
+    await tabB.evaluate((r) => localStorage.setItem('yuzu.design.pendingAssign', JSON.stringify(r)), record(y));
+    await expect(page.getByTestId('design-assign-op')).toHaveAttribute('data-op', y);
+    // 收尾：作废 Y
+    await page.getByTestId('design-assign-abandon').click();
+    await expect(page.getByTestId('design-assign-pending')).toHaveCount(0);
+    expect(await tabB.evaluate(() => localStorage.getItem('yuzu.design.pendingAssign'))).toBeNull();
+    await tabB.close();
+  });
 });

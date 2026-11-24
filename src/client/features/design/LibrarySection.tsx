@@ -4,7 +4,7 @@
 //   · 素材：字体、图片、视频按种类筛，网格看；拖进来或点「上传」；点开一份看各版、用在哪、改名字与说明、传新版、归档。
 // 切换带操作编号：先在本机记下这一笔再发，结果不确定时原样重提（同一个编号不会换两次，AGENTS.md「结果待确认」）。
 
-import { useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, ArrowLeftRight, Film, Image as ImageIcon, RotateCcw, Type, Upload } from 'lucide-react';
 import { DESIGN_KIND_LABELS, DESIGN_LIMITS, designFileUrl, type DesignAsset, type DesignAssetDetail, type DesignAssetKind, type DesignSlot, type DesignSlotState } from '@shared/design';
@@ -120,6 +120,11 @@ const writePending = (p: PendingAssign | null): boolean => {
   }
 };
 
+/** 只在本机记录还是这一笔时才删（Codex 审查：两个窗口时，别的窗口可能已经换成了另一笔待确认的，不能误删） */
+const clearPendingIf = (opKey: string) => {
+  if (readPending()?.body.opKey === opKey) writePending(null);
+};
+
 function useAssign() {
   const qc = useQueryClient();
   const toast = useToast();
@@ -127,15 +132,36 @@ function useAssign() {
   const store = session?.store ?? null;
   const [pending, setPending] = useState<PendingAssign | null>(readPending);
   const [busy, setBusy] = useState(false);
+  // 同一台电脑开了几个窗口（Codex 审查）：别的窗口改了本机记录，这里跟着换，显示的永远是存着的那一笔
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PENDING_KEY || e.key === null) setPending(readPending());
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  /** 页面上显示的那一笔与本机存着的不是同一笔（别的窗口处理过）：换成存着的，这次不动 */
+  const stale = (p: PendingAssign) => {
+    const stored = readPending();
+    if (stored?.body.opKey === p.body.opKey) return false;
+    setPending(stored);
+    toast({ tone: 'info', title: '另一个窗口已经处理过这一笔', body: stored ? '现在显示的是本机存着的那一笔，请再看一眼' : '本机已经没有待确认的切换了' });
+    return true;
+  };
   /** retry：从「结果待确认」里原样重提（第一次提交被明确拒绝才清本机记录；重提被拒不能断定原来那次不会生效，留着，查回或确认作废） */
   const send = async (p: PendingAssign, retry = false) => {
-    // 上一笔结果还没确认时不许再换（Codex 审查）：本机只记一笔，新的一笔会把原来那笔的编号与内容盖掉，原请求晚到就没法查回、作废
-    if (!retry && (pending ?? readPending())) {
+    // 上一笔结果还没确认时不许再换（Codex 审查）：本机只记一笔，新的一笔会把原来那笔的编号与内容盖掉，原请求晚到就没法查回、作废。
+    // 以本机存着的为准（别的窗口可能刚记下一笔）
+    const stored = readPending();
+    if (!retry && stored) {
+      setPending(stored);
       toast({ tone: 'error', title: '上一次切换还没确认结果', body: '先在上面查回、原样重提或确认作废，再换别的' });
       return;
     }
+    // 重提只重提本机存着的那一笔：别的窗口已经换成另一笔的，不盖掉它
+    if (retry && stale(p)) return;
     // 先在本机记下这一笔（编号与内容），记不下就不发（AGENTS.md「结果待确认」）
-    if (!writePending(p)) {
+    if (!retry && !writePending(p)) {
       toast({ tone: 'error', title: '这台电脑存不了本机记录（浏览器设置或隐私模式），没有发出去；换一台或改设置再试' });
       return;
     }
@@ -143,14 +169,14 @@ function useAssign() {
     setBusy(true);
     try {
       await api.post(`/api/design/slots/${p.slot}/assign`, p.body);
-      writePending(null);
-      setPending(null);
+      clearPendingIf(p.body.opKey);
+      setPending(readPending());
       toast({ tone: 'success', title: '已换好，各处下次刷新时用上' });
     } catch (e) {
       // 第一次提交就被明确拒绝（别人先换过、版本不对……）：不会生效，清掉本机记录；重提被拒的留着（Codex 审查）
       if (e instanceof ApiError && !retry) {
-        writePending(null);
-        setPending(null);
+        clearPendingIf(p.body.opKey);
+        setPending(readPending());
       }
       toast({ tone: 'error', title: errorMessage(e) });
     } finally {
@@ -167,22 +193,23 @@ function useAssign() {
   };
   /** 这一笔是不是在别的门店发起的：是的话查回、重提、作废都不在这里做，切回那家店再处理（原记录留着） */
   const elsewhere = !!pending && !!store && pending.body.storeId !== store.id;
-  const clear = () => {
-    writePending(null);
-    setPending(null);
+  const clear = (opKey: string) => {
+    clearPendingIf(opKey);
+    setPending(readPending());
     void qc.invalidateQueries({ queryKey: ['design'] });
   };
   /** 查回（只读）：换上了的清掉记录；查不到不等于没生效，只能原样重提或确认作废 */
   const lookup = async () => {
-    if (!pending || elsewhere) return;
+    if (!pending || elsewhere || stale(pending)) return;
+    const key = pending.body.opKey;
     setBusy(true);
     try {
-      const r = await api.get<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}`);
+      const r = await api.get<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${key}`);
       if (r.found) {
-        clear();
+        clear(key);
         toast({ tone: 'success', title: '已查回：这一笔已经换好了' });
       } else if (r.abandoned) {
-        clear();
+        clear(key);
         toast({ tone: 'info', title: '这一笔已经确认作废，没有换' });
       } else toast({ tone: 'info', title: '还查不到这一笔', body: '查不到不等于没生效：可以原样重提，或确认作废后重新操作' });
     } catch (e) {
@@ -193,11 +220,12 @@ function useAssign() {
   };
   /** 确认作废：服务端在用途锁里登记，之后原请求晚到也不换；已经换了的给结果 */
   const abandon = async () => {
-    if (!pending || elsewhere) return;
+    if (!pending || elsewhere || stale(pending)) return;
+    const key = pending.body.opKey;
     setBusy(true);
     try {
-      const r = await api.post<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}/abandon`, { slot: pending.slot, storeId: pending.body.storeId });
-      clear();
+      const r = await api.post<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${key}/abandon`, { slot: pending.slot, storeId: pending.body.storeId });
+      clear(key);
       toast({ tone: r.found ? 'success' : 'info', title: r.found ? '这一笔其实已经换好了' : '已确认作废：原来那一笔不会再换，可以重新操作' });
     } catch (e) {
       toast({ tone: 'error', title: errorMessage(e) });
@@ -234,7 +262,7 @@ function SlotsPane() {
               <Button size="sm" loading={busy} onClick={() => void lookup()} data-testid="design-assign-lookup">
                 查回
               </Button>
-              <Button size="sm" variant="primary" loading={busy} onClick={() => void resend()}>
+              <Button size="sm" variant="primary" loading={busy} onClick={() => void resend()} data-testid="design-assign-resend">
                 原样再提交一次
               </Button>
               <Button size="sm" variant="ghost" loading={busy} onClick={() => void abandon()} data-testid="design-assign-abandon">
@@ -243,7 +271,9 @@ function SlotsPane() {
             </span>
           }
         >
-          同一个操作编号再提交不会换两次；已经换好的会直接显示结果。不要了就「确认作废」，之后原来那一笔晚到也不会换。
+          <span data-testid="design-assign-op" data-op={pending.body.opKey}>
+            同一个操作编号再提交不会换两次；已经换好的会直接显示结果。不要了就「确认作废」，之后原来那一笔晚到也不会换。
+          </span>
         </Notice>
       )}
       <div className="grid gap-4 lg:grid-cols-2">
