@@ -301,13 +301,16 @@ async function slotStates(db: Db): Promise<DesignSlotState[]> {
   });
 }
 
-/** 某个用途现在用的文件（各处用：平板菜单的品牌字体……）；没设为空 */
-export async function slotFile(db: Db, slot: DesignSlot): Promise<{ versionId: number; mime: string; data: Buffer; sha256: string } | null> {
-  const [row] = await db<{ versionId: number | null; mime: string | null; data: Buffer | null; sha256: string | null }[]>`
-    SELECT x.version_id, v.mime, v.data, v.sha256 FROM design_slot_assignments x LEFT JOIN design_asset_versions v ON v.id = x.version_id
+/**
+ * 某个用途现在用哪一版（各处用：平板菜单的品牌字体……）；没设为空。只读版本号与格式、不读文件内容（Codex 安全审查）：
+ * 文件一律从 /api/design/files/:id 取，那里有下载占位与分段读，别的地址不整份读进内存
+ */
+export async function slotVersion(db: Db, slot: DesignSlot): Promise<{ versionId: number; mime: string } | null> {
+  const [row] = await db<{ versionId: number | null; mime: string | null }[]>`
+    SELECT x.version_id, v.mime FROM design_slot_assignments x LEFT JOIN design_asset_versions v ON v.id = x.version_id
     WHERE x.store_id = ${currentStoreId()} AND x.slot = ${slot} ORDER BY x.id DESC LIMIT 1`;
-  if (!row || row.versionId === null || !row.data) return null;
-  return { versionId: Number(row.versionId), mime: row.mime!, data: row.data, sha256: row.sha256! };
+  if (!row || row.versionId === null || !row.mime) return null;
+  return { versionId: Number(row.versionId), mime: row.mime };
 }
 
 // ───────────────────────── 写 ─────────────────────────

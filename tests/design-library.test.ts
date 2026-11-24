@@ -270,9 +270,16 @@ describe('素材库', () => {
   it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {
     const font = ((await api(ctx.app, designer, 'GET', '/api/design/assets?kind=font')).body as { latest: { id: number } }[])[0]!;
     expect((await assign(designer, 'emenu.font.en', font.latest.id, null)).status).toBe(200);
+    // 只按版本号给 ETag，内容转到 /api/design/files/:id 取（那里有下载占位与分段读；Codex 安全审查）
     const res = await ctx.app.inject({ method: 'GET', url: '/api/emenu/fonts/brand-en', headers: { cookie: ctx.owner } });
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(`/api/design/files/${font.latest.id}`);
     expect(res.headers.etag).toBe(`"design-${font.latest.id}"`);
+    const same = await ctx.app.inject({ method: 'GET', url: '/api/emenu/fonts/brand-en', headers: { cookie: ctx.owner, 'if-none-match': `"design-${font.latest.id}"` } });
+    expect(same.statusCode).toBe(304);
+    const file = await ctx.app.inject({ method: 'GET', url: res.headers.location as string, headers: { cookie: ctx.owner } });
+    expect([file.statusCode, file.headers['content-type']]).toEqual([200, 'font/woff2']);
+    expect((await ctx.app.inject({ method: 'GET', url: '/api/emenu/fonts/brand-en' })).statusCode).toBe(401);
     expect((await api(ctx.app, ctx.owner, 'GET', '/api/admin/emenu/brand-font')).body).toMatchObject({ state: 'active', source: 'library' });
     expect((await assign(designer, 'emenu.font.en', null, font.latest.id)).status).toBe(200);
     expect((await api(ctx.app, ctx.owner, 'GET', '/api/admin/emenu/brand-font')).body.source).not.toBe('library');
