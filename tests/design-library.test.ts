@@ -17,9 +17,21 @@ let designer2: string;
 let clerk: string;
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP8z8DwnxEJMAIAJF4C/3FpsJcAAAAASUVORK5CYII=', 'base64');
-// 只要文件头对：wOF2 字体、ftyp 视频（素材库只认头、不解码）
-const WOFF2 = Buffer.concat([Buffer.from('wOF2', 'latin1'), Buffer.alloc(60, 1)]);
-const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(60, 2)]);
+// 素材库不解码，只核对结构：WOFF2 头里的长度等于文件长度；MP4 顶层盒子首尾相接、有 ftyp、moov、mdat
+function woff2(fill: number, n = 60) {
+  const b = Buffer.concat([Buffer.from('wOF2', 'latin1'), Buffer.alloc(n, fill)]);
+  b.writeUInt32BE(b.length, 8);
+  return b;
+}
+const box = (type: string, payload: Buffer) => {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(8 + payload.length, 0);
+  head.write(type, 4, 'latin1');
+  return Buffer.concat([head, payload]);
+};
+const mp4 = (n: number, fill: number) => Buffer.concat([box('ftyp', Buffer.from('isom\0\0\0\0isommp41', 'latin1')), box('moov', Buffer.alloc(16, 1)), box('mdat', Buffer.alloc(n, fill))]);
+const WOFF2 = woff2(1);
+const MP4 = mp4(60, 2);
 
 async function upload(app: FastifyInstance, cookie: string, query: string, body: Buffer) {
   const res = await app.inject({ method: 'POST', url: `/api/design/upload?${query}`, headers: { cookie, 'content-type': 'application/octet-stream' }, payload: body });
@@ -49,6 +61,7 @@ describe('素材库', () => {
     expect((await upload(ctx.app, designer, 'kind=video&name=待机', MP4)).status).toBe(201);
     expect((await upload(ctx.app, designer, 'kind=video&name=假视频', PNG)).body.error.code).toBe('DESIGN_TYPE');
     const trial = Buffer.concat([WOFF2, Buffer.from('Unlicensed Trial', 'latin1')]);
+    trial.writeUInt32BE(trial.length, 8);
     expect((await upload(ctx.app, designer, 'kind=font&name=试用&note=x', trial)).body.error.code).toBe('DESIGN_FONT_TRIAL');
     expect((await upload(ctx.app, clerk, 'kind=image&name=x', PNG)).status).toBe(403);
     expect((await api(ctx.app, clerk, 'GET', '/api/design/assets')).status).toBe(403);
@@ -138,6 +151,38 @@ describe('素材库', () => {
     } finally {
       setDesignQuotaForTest(null);
     }
+    // 总版本数、每人每天的版本数也有上限（Codex 安全审查：只限字节时小文件能存上亿条）
+    const [{ total }] = (await ctx.sql<{ total: number }[]>`SELECT count(*)::int AS total FROM design_asset_versions`) as unknown as [{ total: number }];
+    setDesignQuotaForTest({ versions: total });
+    try {
+      const over = await upload(ctx.app, designer, 'kind=image&name=超数', solidPng(0x93, 0x94, 0x95));
+      expect([over.status, over.body.error.code]).toEqual([413, 'DESIGN_QUOTA']);
+    } finally {
+      setDesignQuotaForTest(null);
+    }
+    const [{ mine }] = (await ctx.sql<{ mine: number }[]>`
+      SELECT count(*)::int AS mine FROM design_asset_versions v JOIN staff s ON s.id = v.created_by WHERE s.username = 'artist2' AND v.created_at > now() - interval '24 hours'`) as unknown as [
+      { mine: number },
+    ];
+    setDesignQuotaForTest({ perStaffDay: mine });
+    try {
+      const over = await upload(ctx.app, designer2, 'kind=image&name=当天超数', solidPng(0x96, 0x97, 0x98));
+      expect([over.status, over.body.error.code]).toEqual([429, 'DESIGN_DAILY_LIMIT']);
+    } finally {
+      setDesignQuotaForTest(null);
+    }
+    // 只有文件头的「视频」「字体」不收：要像个能播的视频、完整的字体
+    const headOnly = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(1, 0)]);
+    expect((await upload(ctx.app, designer, 'kind=video&name=空壳', headOnly)).body.error.code).toBe('DESIGN_TYPE');
+    expect((await upload(ctx.app, designer, 'kind=video&name=没有画面', Buffer.concat([box('ftyp', Buffer.from('isom', 'latin1')), box('moov', Buffer.alloc(4))]))).body.error.code).toBe(
+      'DESIGN_TYPE',
+    );
+    const badWebm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x00]);
+    expect((await upload(ctx.app, designer, 'kind=video&name=坏webm', badWebm)).body.error.code).toBe('DESIGN_TYPE');
+    const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x81, 0x00, 0x18, 0x53, 0x80, 0x67, 0x84]), Buffer.alloc(4, 9)]);
+    expect((await upload(ctx.app, designer, 'kind=video&name=好webm', webm)).status).toBe(201);
+    const shortFont = Buffer.concat([Buffer.from('wOF2', 'latin1'), Buffer.alloc(9, 1)]);
+    expect((await upload(ctx.app, designer, `kind=font&name=半个字体&note=${encodeURIComponent('授权')}`, shortFont)).body.error.code).toBe('DESIGN_TYPE');
     // 占位放掉了：接着能传
     expect((await upload(ctx.app, designer, 'kind=image&name=没超额', solidPng(0x90, 0x91, 0x92))).status).toBe(201);
   });
@@ -155,7 +200,7 @@ describe('素材库', () => {
   });
 
   it('下载按段读出来送：超过一段（1MB）的文件逐字节一样，带 content-length（Codex 安全审查）', async () => {
-    const big = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(2_600_000, 7), Buffer.from('end', 'latin1')]);
+    const big = mp4(2_600_000, 7);
     const v = (await upload(ctx.app, designer, 'kind=video&name=分段', big)).body as { latest: { id: number } };
     const res = await ctx.app.inject({ method: 'GET', url: `/api/design/files/${v.latest.id}`, headers: { cookie: clerk } });
     expect(res.statusCode).toBe(200);
@@ -171,7 +216,7 @@ describe('素材库', () => {
   });
 
   it('下载到一半断开：占位放掉，之后照常能取（Codex 审查）', async () => {
-    const big = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(5_000_000, 3)]);
+    const big = mp4(5_000_000, 3);
     const v = (await upload(ctx.app, designer, 'kind=video&name=断开', big)).body as { latest: { id: number } };
     const address = await ctx.app.listen({ port: 0, host: '127.0.0.1' });
     try {

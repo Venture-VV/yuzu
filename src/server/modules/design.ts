@@ -14,7 +14,9 @@ import {
   DESIGN_LIMITS,
   DESIGN_SLOT_KEYS,
   DESIGN_SLOTS,
+  DESIGN_DAILY_VERSIONS_PER_STAFF,
   DESIGN_TOTAL_MAX_BYTES,
+  DESIGN_TOTAL_MAX_VERSIONS,
   type DesignAsset,
   type DesignAssetDetail,
   type DesignAssetKind,
@@ -89,6 +91,61 @@ function fontFamilyOf(b: Buffer): string | null {
 /** 试用版字体（名称表里写着 Unlicensed Trial）不收：条款不许放在服务器上、不许分发（与 brand-fonts 目录同一规矩） */
 const isTrialFont = (b: Buffer) => b.includes(Buffer.from('Unlicensed Trial', 'latin1')) || b.includes(Buffer.from('Unlicensed Trial', 'utf16le').swap16());
 
+/** MP4：顶层盒子（4 字节长度 + 4 字节类型，长度 1 时后接 8 字节长度，0 表示到文件尾）首尾相接走到文件尾，第一个是 ftyp，有 moov 与 mdat */
+function mp4Ok(b: Buffer): boolean {
+  const seen = new Set<string>();
+  let at = 0;
+  while (at < b.length) {
+    if (at + 8 > b.length) return false;
+    let size = b.readUInt32BE(at);
+    const type = b.toString('latin1', at + 4, at + 8);
+    if (!/^[\x20-\x7e]{4}$/.test(type)) return false;
+    if (at === 0 && type !== 'ftyp') return false;
+    if (size === 1) {
+      if (at + 16 > b.length) return false;
+      size = Number(b.readBigUInt64BE(at + 8));
+      if (size < 16) return false;
+    } else if (size === 0) size = b.length - at;
+    else if (size < 8) return false;
+    if (at + size > b.length) return false;
+    seen.add(type);
+    at += size;
+  }
+  return seen.has('moov') && seen.has('mdat');
+}
+
+/** EBML 的变长数字（长度）：第一个字节前面有几个 0 位就再读几个字节 */
+function ebmlSize(b: Buffer, at: number): { value: number; len: number } | null {
+  const first = b[at];
+  if (first === undefined || first === 0) return null;
+  const len = Math.clz32(first) - 23;
+  if (len > 8 || at + len > b.length) return null;
+  let value = first & (0xff >> len);
+  for (let i = 1; i < len; i += 1) value = value * 256 + b[at + i]!;
+  return { value, len };
+}
+
+/** WebM：EBML 头（1A45DFA3）读完长度跳过，紧接着是 Segment（18538067），且 Segment 里有内容 */
+function webmOk(b: Buffer): boolean {
+  const head = ebmlSize(b, 4);
+  if (!head) return false;
+  const seg = 4 + head.len + head.value;
+  if (seg + 5 > b.length || b.readUInt32BE(seg) !== 0x18538067) return false;
+  const body = ebmlSize(b, seg + 4);
+  return !!body && seg + 4 + body.len < b.length;
+}
+
+/** TTF / OTF：表目录里每张表都在文件里 */
+function fontTablesOk(b: Buffer): boolean {
+  const count = b.readUInt16BE(4);
+  if (count === 0 || 12 + count * 16 > b.length) return false;
+  for (let i = 0; i < count; i += 1) {
+    const r = 12 + i * 16;
+    if (b.readUInt32BE(r + 8) + b.readUInt32BE(r + 12) > b.length) return false;
+  }
+  return true;
+}
+
 export function parseDesignFile(kind: DesignAssetKind, bytes: Buffer): Parsed {
   if (bytes.length === 0) throw badRequest('文件是空的');
   const limit = DESIGN_LIMITS[kind];
@@ -102,12 +159,17 @@ export function parseDesignFile(kind: DesignAssetKind, bytes: Buffer): Parsed {
     const head = bytes.length >= 12 ? bytes.toString('latin1', 0, 4) : '';
     const mime = head === 'wOF2' ? 'font/woff2' : head === 'wOFF' ? 'font/woff' : head === 'OTTO' ? 'font/otf' : bytes.length >= 12 && isTrueType(bytes) ? 'font/ttf' : null;
     if (!mime) throw unprocessable('DESIGN_TYPE', `字体只收 ${limit.formats}`);
+    // WOFF / WOFF2 的头里写着整个文件多长：对不上就是不完整或不是字体（Codex 安全审查：只认文件头的话几十字节也能存进来）
+    if ((mime === 'font/woff2' || mime === 'font/woff') && bytes.readUInt32BE(8) !== bytes.length) throw unprocessable('DESIGN_TYPE', '字体文件不完整（文件头写的长度对不上）');
+    if ((mime === 'font/ttf' || mime === 'font/otf') && !fontTablesOk(bytes)) throw unprocessable('DESIGN_TYPE', '字体文件不完整（字体表超出文件）');
     if (isTrialFont(bytes)) throw unprocessable('DESIGN_FONT_TRIAL', '这是试用版字体（写着 Unlicensed Trial），条款不许放在服务器上：请换成授权包里的文件');
     return { mime, bytes, sha256, width: null, height: null, fontFamily: mime === 'font/ttf' || mime === 'font/otf' ? fontFamilyOf(bytes) : null };
   }
   const mp4 = bytes.length > 12 && bytes.toString('latin1', 4, 8) === 'ftyp';
   const webm = bytes.length > 4 && bytes.readUInt32BE(0) === 0x1a45dfa3;
   if (!mp4 && !webm) throw unprocessable('DESIGN_TYPE', `视频只收 ${limit.formats}`);
+  // 不解码，但要像个能播的文件（Codex 安全审查）：MP4 顶层的盒子首尾相接、有 moov（播放信息）和 mdat（画面数据）；WebM 头后面接着 Segment
+  if (mp4 ? !mp4Ok(bytes) : !webmOk(bytes)) throw unprocessable('DESIGN_TYPE', '视频文件不完整或不是能播放的视频');
   return { mime: mp4 ? 'video/mp4' : 'video/webm', bytes, sha256, width: null, height: null, fontFamily: null };
 }
 
@@ -286,16 +348,26 @@ const UploadQuery = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
-let quotaBytes = DESIGN_TOTAL_MAX_BYTES;
-/** 只给用例：把总量上限调小，核对超限的拒绝（不用真的存 2GB） */
-export function setDesignQuotaForTest(bytes: number | null) {
-  quotaBytes = bytes ?? DESIGN_TOTAL_MAX_BYTES;
+const QUOTA_DEFAULTS = { bytes: DESIGN_TOTAL_MAX_BYTES, versions: DESIGN_TOTAL_MAX_VERSIONS, perStaffDay: DESIGN_DAILY_VERSIONS_PER_STAFF };
+let quota = { ...QUOTA_DEFAULTS };
+/** 只给用例：把总量、版本数、每人每天的上限调小，核对超限的拒绝（不用真的存 2GB） */
+export function setDesignQuotaForTest(limits: number | Partial<typeof QUOTA_DEFAULTS> | null) {
+  quota = limits === null ? { ...QUOTA_DEFAULTS } : typeof limits === 'number' ? { ...QUOTA_DEFAULTS, bytes: limits } : { ...QUOTA_DEFAULTS, ...limits };
 }
 
-/** 存之前核对总量（素材库的总量咨询锁 design_quota：几次上传的核对与写入排队，不会两个一起钻过上限） */
-async function assertQuota(tx: Tx, bytes: number) {
+/**
+ * 存之前核对总量（素材库的总量咨询锁 design_quota：几次上传的核对与写入排队，不会两个一起钻过上限）：
+ * 总字节、总版本数、这个人 24 小时内新存的版本数（Codex 安全审查：只限字节时小文件能存上亿条）
+ */
+async function assertQuota(tx: Tx, bytes: number, staffId: number) {
   await tx`SELECT pg_advisory_xact_lock(hashtext('design_quota'))`;
-  const [row] = await tx<{ used: string }[]>`SELECT coalesce(sum(size_bytes), 0)::text AS used FROM design_asset_versions`;
+  const [row] = await tx<{ used: string; versions: number; mine: number }[]>`
+    SELECT coalesce(sum(size_bytes), 0)::text AS used, count(*)::int AS versions,
+           count(*) FILTER (WHERE created_by = ${staffId} AND created_at > now() - interval '24 hours')::int AS mine
+    FROM design_asset_versions`;
+  if (row!.versions + 1 > quota.versions) throw new AppError(413, 'DESIGN_QUOTA', `素材库已有 ${row!.versions} 个版本，到了 ${quota.versions} 个的上限，请找店主处理`);
+  if (row!.mine + 1 > quota.perStaffDay) throw new AppError(429, 'DESIGN_DAILY_LIMIT', `你 24 小时内已存了 ${row!.mine} 个版本，每人每天最多 ${quota.perStaffDay} 个，明天再传或找店主处理`);
+  const quotaBytes = quota.bytes;
   const used = Number(row!.used);
   if (used + bytes > quotaBytes) {
     throw new AppError(
@@ -327,7 +399,7 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
       if (same) return q.assetId;
       const [last] = await tx<{ versionNo: number }[]>`SELECT version_no FROM design_asset_versions WHERE asset_id = ${q.assetId} ORDER BY version_no DESC LIMIT 1`;
       id = q.assetId;
-      await assertQuota(tx, file.bytes.length);
+      await assertQuota(tx, file.bytes.length, staffId);
       await tx`
         INSERT INTO design_asset_versions (asset_id, version_no, sha256, mime, size_bytes, data, width, height, font_family, created_by)
         VALUES (${id}, ${(last?.versionNo ?? 0) + 1}, ${file.sha256}, ${file.mime}, ${file.bytes.length}, ${file.bytes}, ${file.width}, ${file.height}, ${file.fontFamily}, ${staffId})`;
@@ -338,7 +410,7 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
         SELECT v.asset_id FROM design_asset_versions v JOIN design_assets a ON a.id = v.asset_id
         WHERE v.sha256 = ${file.sha256} AND a.kind = ${q.kind} AND a.archived_at IS NULL ORDER BY v.id DESC LIMIT 1`;
       if (dup) return Number(dup.assetId);
-      await assertQuota(tx, file.bytes.length);
+      await assertQuota(tx, file.bytes.length, staffId);
       const name = q.name || file.fontFamily || `${DESIGN_KIND_LABELS[q.kind]} ${new Date().toISOString().slice(0, 10)}`;
       const [row] = await tx<{ id: number }[]>`
         INSERT INTO design_assets (kind, name, note, created_by) VALUES (${q.kind}, ${name.slice(0, 60)}, ${q.note ?? ''}, ${staffId}) RETURNING id`;

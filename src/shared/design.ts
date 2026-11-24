@@ -12,6 +12,10 @@ export const DESIGN_LIMITS: Record<DesignAssetKind, { maxBytes: number; formats:
 
 /** 素材库一共能存多少（所有素材的所有版本，归档的也算；Codex 安全审查）：文件存在数据库里，跟着每份备份走，不让它无限长 */
 export const DESIGN_TOTAL_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/** 素材库一共能有多少个版本（Codex 安全审查：只限字节的话，几十字节的小文件可以存上亿条，每条都有素材、版本、日志行） */
+export const DESIGN_TOTAL_MAX_VERSIONS = 20_000;
+/** 每人每 24 小时最多存多少个新版本（重传同一个文件不算；设计师正常一天用不到这么多） */
+export const DESIGN_DAILY_VERSIONS_PER_STAFF = 300;
 
 /**
  * 用途：系统里登记好的「这个位置用哪份素材」。每个用途限定一种素材；没设（或切成「不用素材」）时照原来的样子。

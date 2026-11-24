@@ -665,8 +665,20 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
                 传新版（编号不变）
               </Button>
             )}
-            {!a.archived && form && <span className="self-center text-[12.5px] text-ink-3">名字、标签、说明改了还没保存：先保存，再传新版</span>}
-            <Button variant="ghost" icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />} loading={busy} onClick={() => void archive(a, !a.archived)}>
+            {form && (
+              <span className="self-center text-[12.5px] text-ink-3" data-testid="design-meta-dirty">
+                名字、标签、说明改了还没保存：先保存，再{a.archived ? '恢复' : '传新版或归档'}
+              </span>
+            )}
+            {/* 归档 / 恢复会改素材的修改时间：有没保存的改动时不让点（Codex 审查），否则之后保存一定撞 ASSET_CHANGED、草稿被清掉 */}
+            <Button
+              variant="ghost"
+              icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
+              loading={busy}
+              disabled={!!form}
+              title={form ? '名字、标签、说明改了还没保存：先保存或关掉重开' : undefined}
+              onClick={() => void archive(a, !a.archived)}
+            >
               {a.archived ? '恢复' : '归档'}
             </Button>
             <a className="tap relative inline-flex h-9 items-center rounded-md px-3 text-[13px] font-semibold text-pine hover:underline" href={designFileUrl(a.latest.id)} download={a.name}>
