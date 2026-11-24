@@ -29,6 +29,7 @@ import { isUniqueViolation, type Db, type Tx } from '../db';
 import { guardAny, sessionOnly } from '../auth/guard';
 import { writeAudit } from '../lib/audit';
 import type { Deps } from '../lib/context';
+import { can } from '@shared/permissions';
 import { AppError, badRequest, conflict, notFound, unprocessable } from '../lib/errors';
 import { currentStoreId } from '../lib/store-context';
 import { setTxTimeouts } from '../lib/tx';
@@ -554,6 +555,12 @@ const ListQuery = z.object({
   before: z.coerce.number().int().positive().optional(),
 });
 
+/** 不管素材的账号能看哪些用途：平板菜单英文字体只给能打开菜单的（与 /api/emenu/fonts 一样），门户横幅、大屏视频登录了都看得到 */
+function slotReadable(req: FastifyRequest, slot: DesignSlot): boolean {
+  if (slot === 'emenu.font.en') return can(req.actor, 'emenu.view') || can(req.actor, 'emenu.manage');
+  return true;
+}
+
 export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   const { sql } = deps;
   // 素材库与用途：设计师（工作台）、能改规则的店主店总
@@ -698,6 +705,15 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   };
   app.get('/api/design/files/:id', { onRequest: takeDownload, onResponse: releaseDownload, onRequestAbort: releaseDownload }, async (req, reply) => {
     const id = parse(idParam, req.params).id;
+    // 谁能取哪份文件（Codex 安全审查）：管素材的（UI 工作台编辑、设置管理）都能取（预览、下载、选版本）；
+    // 别的登录账号只能取「这家门店现在某个用途正在用的」那一版，且这个用途是他能看的（平板英文字体要能打开菜单）。
+    // 没上架的、归档的、别的版本按「文件不存在」回，不让按编号一个个试出来
+    if (!can(req.actor, 'studio.edit') && !can(req.actor, 'settings.manage')) {
+      const live = await sql<{ slot: DesignSlot }[]>`
+        SELECT slot FROM (SELECT DISTINCT ON (slot) slot, version_id FROM design_slot_assignments WHERE store_id = ${currentStoreId()} ORDER BY slot, id DESC) cur
+        WHERE version_id = ${id}`;
+      if (!live.some((l) => slotReadable(req, l.slot))) throw notFound('文件不存在');
+    }
     const [v] = await sql<{ mime: string; size: number }[]>`SELECT mime, size_bytes AS size FROM design_asset_versions WHERE id = ${id}`;
     if (!v) throw notFound('文件不存在');
     for (const [k, val] of Object.entries(assetHeaders(v.mime))) reply.header(k, val);
