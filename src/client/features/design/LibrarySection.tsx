@@ -98,6 +98,11 @@ function useAssign() {
   const [busy, setBusy] = useState(false);
   /** retry：从「结果待确认」里原样重提（第一次提交被明确拒绝才清本机记录；重提被拒不能断定原来那次不会生效，留着，查回或确认作废） */
   const send = async (p: PendingAssign, retry = false) => {
+    // 上一笔结果还没确认时不许再换（Codex 审查）：本机只记一笔，新的一笔会把原来那笔的编号与内容盖掉，原请求晚到就没法查回、作废
+    if (!retry && (pending ?? readPending())) {
+      toast({ tone: 'error', title: '上一次切换还没确认结果', body: '先在上面查回、原样重提或确认作废，再换别的' });
+      return;
+    }
     // 先在本机记下这一笔（编号与内容），记不下就不发（AGENTS.md「结果待确认」）
     if (!writePending(p)) {
       toast({ tone: 'error', title: '这台电脑存不了本机记录（浏览器设置或隐私模式），没有发出去；换一台或改设置再试' });
