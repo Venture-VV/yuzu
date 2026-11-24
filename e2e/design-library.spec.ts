@@ -65,4 +65,29 @@ test.describe('Design 素材库', () => {
     await expect(page.getByTestId('portal')).toBeVisible();
     await expect(page.getByTestId('portal-banner')).toHaveCount(0);
   });
+  test('一直开着的门户页：别处换了横幅，一分钟内自己跟上（不用刷新）', async ({ page }) => {
+    await page.clock.install();
+    await login(page);
+    const stamp = Date.now();
+    const cur = (await (await page.request.get('/api/design/current')).json()) as Record<string, number | null>;
+    const before = cur['portal.banner'] ?? null;
+    const set = (versionId: number | null, fromVersionId: number | null) =>
+      page.request.post('/api/design/slots/portal.banner/assign', { data: { versionId, fromVersionId, opKey: crypto.randomUUID(), reason: 'E2E 自动跟上' } });
+    if (before !== null) expect((await set(null, before)).status()).toBe(200);
+    await page.goto('/');
+    await expect(page.getByTestId('portal')).toBeVisible();
+    await expect(page.getByTestId('portal-banner')).toHaveCount(0);
+    // 「另一台电脑」换上横幅
+    const up = await page.request.post(`/api/design/upload?kind=image&name=E2E跟上${stamp.toString(36)}`, {
+      headers: { 'content-type': 'application/octet-stream' },
+      data: solidPng((stamp + 7) % 256, (stamp >> 9) % 256, (stamp >> 17) % 256),
+    });
+    const v = ((await up.json()) as { latest: { id: number } }).latest.id;
+    expect((await set(v, null)).status()).toBe(200);
+    await page.clock.fastForward(61_000);
+    await expect(page.getByTestId('portal-banner')).toBeVisible();
+    expect((await set(null, v)).status()).toBe(200);
+    await page.clock.fastForward(61_000);
+    await expect(page.getByTestId('portal-banner')).toHaveCount(0);
+  });
 });
