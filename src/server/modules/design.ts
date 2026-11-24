@@ -526,6 +526,7 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
     const mine = [...uploading.values()].includes(req.actor.id);
     if (mine || uploading.size >= UPLOAD_SLOTS) throw new AppError(429, 'DESIGN_UPLOAD_BUSY', '正在上传的文件太多，等上一个传完再试');
     uploading.set(req.id, req.actor.id);
+    reply.raw.once('close', () => void releaseSlot(req));
   };
   const releaseSlot = async (req: FastifyRequest) => {
     uploading.delete(req.id);
@@ -603,6 +604,8 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
       });
     }
     if (!downloading.has(req.id)) downloading.set(req.id, staffId);
+    // 连接一断就放掉占位（Codex 审查：客人中途关掉页面、取消视频时，onResponse 与 onRequestAbort 都不一定触发）；放占位可以重复调用
+    reply.raw.once('close', () => void releaseDownload(req));
   };
   const releaseDownload = async (req: FastifyRequest) => {
     if (!downloading.delete(req.id)) return;

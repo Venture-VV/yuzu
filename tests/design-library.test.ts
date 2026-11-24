@@ -170,6 +170,33 @@ describe('素材库', () => {
     expect(all.map((r) => r.statusCode)).toEqual(ids.map(() => 200));
   });
 
+  it('下载到一半断开：占位放掉，之后照常能取（Codex 审查）', async () => {
+    const big = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(5_000_000, 3)]);
+    const v = (await upload(ctx.app, designer, 'kind=video&name=断开', big)).body as { latest: { id: number } };
+    const address = await ctx.app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      // 同一个人连着断开 6 次（超过每人 4 个），之后还能马上取到
+      for (let i = 0; i < 6; i += 1) {
+        const ctrl = new AbortController();
+        const res = await fetch(`${address}/api/design/files/${v.latest.id}`, { headers: { cookie: clerk }, signal: ctrl.signal });
+        expect(res.status).toBe(200);
+        const reader = res.body!.getReader();
+        await reader.read();
+        ctrl.abort();
+        await reader.cancel().catch(() => undefined);
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      const started = Date.now();
+      const ok = await fetch(`${address}/api/design/files/${v.latest.id}`, { headers: { cookie: clerk } });
+      expect(ok.status).toBe(200);
+      expect((await ok.arrayBuffer()).byteLength).toBe(big.length);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      // 断开的连接收掉（app.close 在 afterAll 里关监听）
+      ctx.app.server.closeAllConnections();
+    }
+  }, 60_000);
+
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
     const png = solidPng(0x44, 0x55, 0x66);
     // 两位设计师各传一次（同一个人同时只能传一个，Codex 审查）
