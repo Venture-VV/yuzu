@@ -1,0 +1,97 @@
+// Design 素材库（docs/BOARDS.md 第 4 节）：上传字体、图片、视频（按文件头认格式、限大小、试用字体不收），
+// 每个用途设一份当前使用的、一键切换与切回（操作编号原样重提、别人先换过的拒绝、种类不对的拒绝）；
+// 门户横幅、大屏视频、平板字体读「现在用的」；归档在用的素材要先换掉；员工没有管理权限进不来。
+
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { solidPng } from '../src/server/modules/legacy/samples';
+import { createStaff } from '../src/server/modules/staff';
+import { api, login, PASSWORD, setup, type TestContext } from './helpers';
+
+let ctx: TestContext;
+let designer: string;
+let clerk: string;
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP8z8DwnxEJMAIAJF4C/3FpsJcAAAAASUVORK5CYII=', 'base64');
+// 只要文件头对：wOF2 字体、ftyp 视频（素材库只认头、不解码）
+const WOFF2 = Buffer.concat([Buffer.from('wOF2', 'latin1'), Buffer.alloc(60, 1)]);
+const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(60, 2)]);
+
+async function upload(app: FastifyInstance, cookie: string, query: string, body: Buffer) {
+  const res = await app.inject({ method: 'POST', url: `/api/design/upload?${query}`, headers: { cookie, 'content-type': 'application/octet-stream' }, payload: body });
+  return { status: res.statusCode, body: res.json() };
+}
+const assign = (cookie: string, slot: string, versionId: number | null, fromVersionId: number | null, opKey = randomUUID()) =>
+  api(ctx.app, cookie, 'POST', `/api/design/slots/${slot}/assign`, { versionId, fromVersionId, opKey, reason: '测试' });
+
+beforeAll(async () => {
+  ctx = await setup();
+  await createStaff(ctx.sql, { username: 'artist', displayName: '设计师', role: 'designer', password: PASSWORD, mustChangePassword: false });
+  designer = await login(ctx.app, 'artist');
+  clerk = ctx.clerk;
+}, 120_000);
+afterAll(async () => {
+  await ctx.close();
+});
+
+describe('素材库', () => {
+  it('上传：图片、字体、视频按文件头认；字体要写授权说明；格式不对、试用字体不收；店员进不来', async () => {
+    const img = await upload(ctx.app, designer, 'kind=image&name=横幅一', PNG);
+    expect(img.status, JSON.stringify(img.body)).toBe(201);
+    expect((await upload(ctx.app, designer, 'kind=font&name=英文字体', WOFF2)).body.error.code).toBe('DESIGN_FONT_LICENSE');
+    expect((await upload(ctx.app, designer, `kind=font&name=英文字体&note=${encodeURIComponent('某厂商，门店使用授权')}`, WOFF2)).status).toBe(201);
+    expect((await upload(ctx.app, designer, 'kind=video&name=待机', MP4)).status).toBe(201);
+    expect((await upload(ctx.app, designer, 'kind=video&name=假视频', PNG)).body.error.code).toBe('DESIGN_TYPE');
+    const trial = Buffer.concat([WOFF2, Buffer.from('Unlicensed Trial', 'latin1')]);
+    expect((await upload(ctx.app, designer, 'kind=font&name=试用&note=x', trial)).body.error.code).toBe('DESIGN_FONT_TRIAL');
+    expect((await upload(ctx.app, clerk, 'kind=image&name=x', PNG)).status).toBe(403);
+    expect((await api(ctx.app, clerk, 'GET', '/api/design/assets')).status).toBe(403);
+    const list = (await api(ctx.app, designer, 'GET', '/api/design/assets?kind=image')).body as { name: string }[];
+    expect(list.map((a) => a.name)).toContain('横幅一');
+  });
+
+  it('用途：设成某一版、门户读得到；种类不对拒绝；别人先换过拒绝；原样重提不重复；切回「不用素材」', async () => {
+    const a = (await upload(ctx.app, designer, 'kind=image&name=横幅二', solidPng(0x2f, 0x6f, 0x5e))).body as { id: number; latest: { id: number } };
+    const v1 = a.latest.id;
+    const video = (await api(ctx.app, designer, 'GET', '/api/design/assets?kind=video')).body[0] as { latest: { id: number } };
+    expect((await assign(designer, 'portal.banner', video.latest.id, null)).body.error.code).toBe('DESIGN_KIND_MISMATCH');
+    const key = randomUUID();
+    const set = await assign(designer, 'portal.banner', v1, null, key);
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+    expect(set.body.slot.current).toMatchObject({ versionId: v1 });
+    expect((await assign(designer, 'portal.banner', v1, null, key)).body.replayed).toBe(true);
+    // 看到的「现在用的」已经过时：拒绝
+    expect((await assign(designer, 'portal.banner', null, null)).body.error.code).toBe('SLOT_CHANGED');
+    // 登录了都能读现在用的与文件（门户横幅给所有人看）
+    const current = (await api(ctx.app, clerk, 'GET', '/api/design/current')).body;
+    expect(current['portal.banner']).toBe(v1);
+    const file = await ctx.app.inject({ method: 'GET', url: `/api/design/files/${v1}`, headers: { cookie: clerk } });
+    expect(file.statusCode).toBe(200);
+    expect(file.headers['content-type']).toContain('image/png');
+    expect((await ctx.app.inject({ method: 'GET', url: `/api/design/files/${v1}` })).statusCode).toBe(401);
+    // 加一版：用途不自己跟着换，提示有新版本
+    const v2 = (await upload(ctx.app, designer, `kind=image&assetId=${a.id}`, solidPng(0xe0, 0xa8, 0x2e))).body.latest.id as number;
+    const slots = (await api(ctx.app, designer, 'GET', '/api/design/slots')).body as { slot: string; current: { versionId: number } | null; newerVersionId: number | null }[];
+    expect(slots.find((s) => s.slot === 'portal.banner')).toMatchObject({ current: { versionId: v1 }, newerVersionId: v2 });
+    // 在用的不能归档
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true })).status).toBeGreaterThanOrEqual(400);
+    // 切回不用素材：门户不显示横幅；之后可以归档
+    expect((await assign(designer, 'portal.banner', null, v1)).status).toBe(200);
+    expect((await api(ctx.app, clerk, 'GET', '/api/design/current')).body['portal.banner']).toBeNull();
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true })).status).toBe(200);
+    // 归档的不能再设
+    expect((await assign(designer, 'portal.banner', v2, null)).body.error.code).toBe('DESIGN_ARCHIVED');
+  });
+
+  it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {
+    const font = ((await api(ctx.app, designer, 'GET', '/api/design/assets?kind=font')).body as { latest: { id: number } }[])[0]!;
+    expect((await assign(designer, 'emenu.font.en', font.latest.id, null)).status).toBe(200);
+    const res = await ctx.app.inject({ method: 'GET', url: '/api/emenu/fonts/brand-en', headers: { cookie: ctx.owner } });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.etag).toBe(`"design-${font.latest.id}"`);
+    expect((await api(ctx.app, ctx.owner, 'GET', '/api/admin/emenu/brand-font')).body).toMatchObject({ state: 'active', source: 'library' });
+    expect((await assign(designer, 'emenu.font.en', null, font.latest.id)).status).toBe(200);
+    expect((await api(ctx.app, ctx.owner, 'GET', '/api/admin/emenu/brand-font')).body.source).not.toBe('library');
+  });
+});

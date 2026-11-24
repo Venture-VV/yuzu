@@ -1,0 +1,524 @@
+// Design → 素材库（店主 2026-11-24，docs/BOARDS.md 第 4、9 节）：两个页签——
+//   · 用途：每个用途一张卡，写现在用的哪份素材、谁什么时候换的；「换」从库里选同一种的素材，「切回上一份」「不用素材」一点就换；
+//     素材出了新版本时提示，点了才换（用途不跟着悄悄变）。
+//   · 素材：字体、图片、视频按种类筛，网格看；拖进来或点「上传」；点开一份看各版、用在哪、改名字与说明、传新版、归档。
+// 切换带操作编号：先在本机记下这一笔再发，结果不确定时原样重提（同一个编号不会换两次，AGENTS.md「结果待确认」）。
+
+import { useRef, useState, type DragEvent } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Archive, ArchiveRestore, ArrowLeftRight, Film, Image as ImageIcon, RotateCcw, Type, Upload } from 'lucide-react';
+import { DESIGN_KIND_LABELS, DESIGN_LIMITS, designFileUrl, type DesignAsset, type DesignAssetDetail, type DesignAssetKind, type DesignSlot, type DesignSlotState } from '@shared/design';
+import { api, ApiError, errorMessage } from '../../lib/api';
+import { cn, formatDateTime, uuid } from '../../lib/utils';
+import { Dialog } from '../../components/Overlay';
+import { useToast } from '../../components/Toast';
+import { LoadFailed } from '../../components/LoadFailed';
+import { Badge, Button, Card, Field, Input, Notice, Segmented, Skeleton, Textarea } from '../../components/ui';
+import { SubPane } from '../../components/SubNav';
+import { AdminPage } from '../admin/AdminShell';
+
+const TABS = [
+  { key: 'slots', label: '用途' },
+  { key: 'assets', label: '素材' },
+];
+const keys = { slots: ['design', 'slots'] as const, assets: (kind: string, archived: boolean) => ['design', 'assets', kind, archived] as const };
+const KIND_ICON = { font: Type, image: ImageIcon, video: Film } as const;
+const ACCEPT: Record<DesignAssetKind, string> = { font: '.woff2,.woff,.otf,.ttf', image: 'image/png,image/jpeg,image/webp,image/svg+xml', video: 'video/mp4,video/webm' };
+const mb = (n: number) => `${(n / 1024 / 1024).toFixed(n < 1024 * 1024 ? 2 : 1)} MB`;
+
+export function LibrarySection() {
+  return (
+    <AdminPage section="library" wide tabs={TABS} description="字体、图片、视频存在这里；每个用途选一份当前用的，一点就换，随时切回。">
+      <SubPane tab="slots">
+        <SlotsPane />
+      </SubPane>
+      <SubPane tab="assets">
+        <AssetsPane />
+      </SubPane>
+    </AdminPage>
+  );
+}
+
+// ───────────────────────── 预览 ─────────────────────────
+
+function Preview({ versionId, kind, mime, className }: { versionId: number; kind: DesignAssetKind; mime?: string; className?: string }) {
+  const url = designFileUrl(versionId);
+  if (kind === 'image') return <img src={url} alt="" loading="lazy" className={cn('h-full w-full object-contain', className)} />;
+  if (kind === 'video') return <video src={url} muted loop playsInline preload="metadata" className={cn('h-full w-full object-cover', className)} />;
+  return <FontSample versionId={versionId} mime={mime} className={className} />;
+}
+
+/** 字体样张：把这一版的字体临时加进页面再写一行字 */
+function FontSample({ versionId, className }: { versionId: number; mime?: string; className?: string }) {
+  const family = `yuzu-design-${versionId}`;
+  return (
+    <div className={cn('flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center', className)}>
+      <style>{`@font-face{font-family:"${family}";src:url("${designFileUrl(versionId)}");font-display:swap}`}</style>
+      <span className="truncate text-[26px] leading-tight text-ink" style={{ fontFamily: `"${family}", serif` }}>
+        Tangqi Spa 128
+      </span>
+      <span className="truncate text-[15px] text-ink-2" style={{ fontFamily: `"${family}", serif` }}>
+        柚子 · 汤泉 ¥ 88.00
+      </span>
+    </div>
+  );
+}
+
+// ───────────────────────── 用途 ─────────────────────────
+
+const PENDING_KEY = 'yuzu.design.pendingAssign';
+interface PendingAssign {
+  slot: DesignSlot;
+  body: { versionId: number | null; fromVersionId: number | null; opKey: string; reason: string };
+}
+const readPending = (): PendingAssign | null => {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY);
+    return raw ? (JSON.parse(raw) as PendingAssign) : null;
+  } catch {
+    return null;
+  }
+};
+const writePending = (p: PendingAssign | null): boolean => {
+  try {
+    // 写完读回核对：浏览器悄悄丢了写入（存储满、被清）也当记不下，不发请求
+    const text = p ? JSON.stringify(p) : null;
+    if (text) localStorage.setItem(PENDING_KEY, text);
+    else localStorage.removeItem(PENDING_KEY);
+    return localStorage.getItem(PENDING_KEY) === text;
+  } catch {
+    return false;
+  }
+};
+
+function useAssign() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [pending, setPending] = useState<PendingAssign | null>(readPending);
+  const [busy, setBusy] = useState(false);
+  const send = async (p: PendingAssign) => {
+    // 先在本机记下这一笔（编号与内容），记不下就不发（AGENTS.md「结果待确认」）
+    if (!writePending(p)) {
+      toast({ tone: 'error', title: '这台电脑存不了本机记录（浏览器设置或隐私模式），没有发出去；换一台或改设置再试' });
+      return;
+    }
+    setPending(p);
+    setBusy(true);
+    try {
+      await api.post(`/api/design/slots/${p.slot}/assign`, p.body);
+      writePending(null);
+      setPending(null);
+      toast({ tone: 'success', title: '已换好，各处下次刷新时用上' });
+    } catch (e) {
+      // 明确被拒的（别人先换过、版本不对……）：不会生效，清掉本机记录
+      if (e instanceof ApiError) {
+        writePending(null);
+        setPending(null);
+      }
+      toast({ tone: 'error', title: errorMessage(e) });
+    } finally {
+      setBusy(false);
+      void qc.invalidateQueries({ queryKey: ['design'] });
+    }
+  };
+  const assign = (slot: DesignSlot, from: number | null, to: number | null, reason = '') => send({ slot, body: { versionId: to, fromVersionId: from, opKey: uuid(), reason } });
+  return { assign, pending, resend: () => pending && send(pending), busy };
+}
+
+function SlotsPane() {
+  const q = useQuery({ queryKey: keys.slots, queryFn: () => api.get<DesignSlotState[]>('/api/design/slots') });
+  const { assign, pending, resend, busy } = useAssign();
+  const [picking, setPicking] = useState<DesignSlotState | null>(null);
+  if (q.isPending) return <Skeleton className="h-64" />;
+  if (q.error) return <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
+  return (
+    <div className="space-y-4" data-testid="design-slots">
+      {pending && (
+        <Notice
+          tone="warning"
+          title="上一次切换没收到结果"
+          data-testid="design-assign-pending"
+          action={
+            <Button loading={busy} onClick={() => void resend()}>
+              原样再提交一次
+            </Button>
+          }
+        >
+          同一个操作编号再提交不会换两次；已经换好的会直接显示结果。
+        </Notice>
+      )}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {q.data.map((s) => {
+          const Icon = KIND_ICON[s.kind];
+          const previous = s.history.find((h, i) => i > 0 && h.versionId !== s.current?.versionId);
+          return (
+            <Card key={s.slot} className="overflow-hidden" data-testid={`design-slot-${s.slot}`}>
+              <div className="flex aspect-[16/7] items-center justify-center bg-paper-2">
+                {s.current ? <Preview versionId={s.current.versionId} kind={s.kind} mime={s.current.mime} /> : <span className="text-[13px] text-ink-4">没设：照原来的样子</span>}
+              </div>
+              <div className="space-y-2 p-4">
+                <p className="flex items-center gap-2 text-[15px] font-bold text-ink">
+                  <Icon className="size-4 text-pine" />
+                  {s.label}
+                </p>
+                <p className="text-[12.5px] text-ink-3">{s.where}</p>
+                <p className="text-[13px] text-ink-2" data-testid={`design-slot-current-${s.slot}`}>
+                  {s.current ? `现在用：${s.current.assetName}（第 ${s.current.versionNo} 版）` : '现在用：不用素材'}
+                  {s.changedAt && (
+                    <span className="text-ink-3">
+                      {' '}
+                      · {s.changedByName} {formatDateTime(s.changedAt)}
+                    </span>
+                  )}
+                </p>
+                {s.newerVersionId && (
+                  <Notice tone="info" title="这份素材有新版本">
+                    <Button size="sm" loading={busy} onClick={() => void assign(s.slot, s.current!.versionId, s.newerVersionId, '换成新版')}>
+                      换成新版
+                    </Button>
+                  </Notice>
+                )}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button size="sm" icon={<ArrowLeftRight className="size-4" />} onClick={() => setPicking(s)} data-testid={`design-slot-change-${s.slot}`}>
+                    换
+                  </Button>
+                  {previous && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<RotateCcw className="size-4" />}
+                      loading={busy}
+                      onClick={() => void assign(s.slot, s.current?.versionId ?? null, previous.versionId, '切回上一份')}
+                      data-testid={`design-slot-back-${s.slot}`}
+                    >
+                      切回上一份
+                    </Button>
+                  )}
+                  {s.current && (
+                    <Button size="sm" variant="ghost" loading={busy} onClick={() => void assign(s.slot, s.current!.versionId, null, '不用素材')} data-testid={`design-slot-none-${s.slot}`}>
+                      不用素材
+                    </Button>
+                  )}
+                </div>
+                {s.history.length > 0 && (
+                  <details className="text-[12.5px] text-ink-3">
+                    <summary className="cursor-pointer">切换记录（{s.history.length}）</summary>
+                    <ol className="mt-1 space-y-0.5">
+                      {s.history.map((h) => (
+                        <li key={h.id}>
+                          {formatDateTime(h.at)} · {h.byName} · {h.versionId ? `${h.assetName}（第 ${h.versionNo} 版）` : '不用素材'}
+                          {h.reason && `：${h.reason}`}
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                )}
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      {picking && (
+        <PickDialog
+          slot={picking}
+          onClose={() => setPicking(null)}
+          onPick={(versionId) => {
+            setPicking(null);
+            void assign(picking.slot, picking.current?.versionId ?? null, versionId);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function PickDialog({ slot, onClose, onPick }: { slot: DesignSlotState; onClose: () => void; onPick: (versionId: number) => void }) {
+  const q = useQuery({ queryKey: keys.assets(slot.kind, false), queryFn: () => api.get<DesignAsset[]>(`/api/design/assets?kind=${slot.kind}`) });
+  return (
+    <Dialog open onClose={onClose} title={`「${slot.label}」换成哪一份`} width="max-w-3xl">
+      {q.isPending ? (
+        <Skeleton className="h-40" />
+      ) : q.error ? (
+        <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />
+      ) : q.data.length === 0 ? (
+        <p className="text-[13px] text-ink-3">素材库里还没有{DESIGN_KIND_LABELS[slot.kind]}：先到「素材」页签上传。</p>
+      ) : (
+        <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3" data-testid="design-pick-list">
+          {q.data.map((a) => (
+            <li key={a.id}>
+              <button
+                type="button"
+                className={cn('tap block w-full overflow-hidden rounded-lg border-2 text-left hover:border-pine', slot.current?.assetId === a.id ? 'border-pine' : 'border-line')}
+                onClick={() => onPick(a.latest.id)}
+                data-testid={`design-pick-${a.id}`}
+              >
+                <span className="flex aspect-[4/3] items-center justify-center bg-paper-2">
+                  <Preview versionId={a.latest.id} kind={a.kind} mime={a.latest.mime} />
+                </span>
+                <span className="block truncate px-2 py-1.5 text-[13px] font-semibold">
+                  {a.name} <span className="font-normal text-ink-3">第 {a.latest.versionNo} 版</span>
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Dialog>
+  );
+}
+
+// ───────────────────────── 素材 ─────────────────────────
+
+/** 直接传文件内容（视频几十 MB，不走 Base64）；同一个文件重复传不会多出一份，所以出错了可以放心再传 */
+async function uploadFile(kind: DesignAssetKind, file: File, opts: { assetId?: number; note?: string }) {
+  const params = new URLSearchParams({ kind, name: file.name.replace(/\.[^.]+$/, '').slice(0, 60) });
+  if (opts.assetId) params.set('assetId', String(opts.assetId));
+  if (opts.note) params.set('note', opts.note);
+  const res = await fetch(`/api/design/upload?${params}`, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body: file });
+  const body = (await res.json().catch(() => null)) as { error?: { code: string; message: string } } | DesignAssetDetail | null;
+  if (!res.ok) throw new Error(body && 'error' in body && body.error ? body.error.message : `上传没成功（${res.status}），可以再传一次（同一个文件不会重复）`);
+  return body as DesignAssetDetail;
+}
+
+function AssetsPane() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [kind, setKind] = useState<DesignAssetKind>('image');
+  const [archived, setArchived] = useState(false);
+  const [open, setOpen] = useState<number | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [license, setLicense] = useState('');
+  const [drag, setDrag] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const q = useQuery({ queryKey: keys.assets(kind, archived), queryFn: () => api.get<DesignAsset[]>(`/api/design/assets?kind=${kind}&archived=${archived ? 1 : 0}`) });
+  const send = async (files: FileList | File[]) => {
+    if (kind === 'font' && !license.trim()) {
+      toast({ tone: 'error', title: '字体请先写授权说明（哪家的、授权范围）' });
+      return;
+    }
+    setUploading(true);
+    try {
+      for (const f of Array.from(files)) await uploadFile(kind, f, { note: kind === 'font' ? license.trim() : undefined });
+      toast({ tone: 'success', title: '已上传' });
+    } catch (e) {
+      toast({ tone: 'error', title: errorMessage(e) });
+    } finally {
+      setUploading(false);
+      void qc.invalidateQueries({ queryKey: ['design'] });
+    }
+  };
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDrag(false);
+    if (e.dataTransfer.files.length) void send(e.dataTransfer.files);
+  };
+  return (
+    <div className="space-y-4" data-testid="design-assets">
+      <div className="flex flex-wrap items-center gap-3">
+        <Segmented ariaLabel="种类" value={kind} onChange={(v) => setKind(v)} options={(['image', 'video', 'font'] as const).map((k) => ({ value: k, label: DESIGN_KIND_LABELS[k] }))} />
+        <Segmented
+          ariaLabel="在用或归档"
+          value={archived ? 'archived' : 'live'}
+          onChange={(v) => setArchived(v === 'archived')}
+          options={[
+            { value: 'live', label: '在库' },
+            { value: 'archived', label: '已归档' },
+          ]}
+        />
+      </div>
+      <div
+        className={cn('rounded-xl border-2 border-dashed p-5 text-center transition-colors', drag ? 'border-pine bg-pine-tint/40' : 'border-line-strong bg-card')}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDrag(true);
+        }}
+        onDragLeave={() => setDrag(false)}
+        onDrop={onDrop}
+        data-testid="design-dropzone"
+      >
+        <p className="text-[13.5px] text-ink-2">
+          把{DESIGN_KIND_LABELS[kind]}拖到这里，或
+          <Button size="sm" className="mx-2" icon={<Upload className="size-4" />} loading={uploading} onClick={() => input.current?.click()} data-testid="design-upload">
+            选文件上传
+          </Button>
+        </p>
+        <p className="mt-1 text-[12px] text-ink-3">
+          {DESIGN_LIMITS[kind].formats}，每个最大 {mb(DESIGN_LIMITS[kind].maxBytes)}；同一个文件重复传不会多出一份
+        </p>
+        {kind === 'font' && (
+          <div className="mx-auto mt-3 max-w-md text-left">
+            <Field label="授权说明（必填）" htmlFor="design-license" hint="哪家的字体、授权范围；商业字体没有授权不要上传，试用版会被拒收">
+              <Input id="design-license" value={license} onChange={(e) => setLicense(e.target.value)} placeholder="例如：Dinamo ABC Arizona Flare，网页授权 1 个域名" />
+            </Field>
+          </div>
+        )}
+        <input
+          ref={input}
+          type="file"
+          multiple
+          hidden
+          accept={ACCEPT[kind]}
+          onChange={(e) => {
+            if (e.target.files?.length) void send(e.target.files);
+            e.target.value = '';
+          }}
+        />
+      </div>
+      {q.isPending ? (
+        <Skeleton className="h-48" />
+      ) : q.error ? (
+        <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />
+      ) : q.data.length === 0 ? (
+        <p className="py-8 text-center text-[13px] text-ink-3">{archived ? '没有归档的' : `还没有${DESIGN_KIND_LABELS[kind]}`}</p>
+      ) : (
+        <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4" data-testid="design-asset-grid">
+          {q.data.map((a) => (
+            <li key={a.id}>
+              <button
+                type="button"
+                className="tap mo-lift block w-full overflow-hidden rounded-xl border border-line bg-card text-left shadow-card hover:border-pine/50"
+                onClick={() => setOpen(a.id)}
+                data-testid={`design-asset-${a.id}`}
+              >
+                <span className="flex aspect-[4/3] items-center justify-center bg-paper-2">
+                  <Preview versionId={a.latest.id} kind={a.kind} mime={a.latest.mime} />
+                </span>
+                <span className="block space-y-0.5 px-3 py-2">
+                  <span className="block truncate text-[13.5px] font-bold text-ink">{a.name}</span>
+                  <span className="flex flex-wrap items-center gap-1 text-[12px] text-ink-3">
+                    第 {a.latest.versionNo} 版 · {mb(a.latest.sizeBytes)}
+                    {a.latest.width && a.latest.height ? ` · ${a.latest.width}×${a.latest.height}` : ''}
+                    {a.usedBy.length > 0 && <Badge tone="pine">在用</Badge>}
+                  </span>
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open !== null && <AssetDialog id={open} onClose={() => setOpen(null)} />}
+    </div>
+  );
+}
+
+function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const q = useQuery({ queryKey: ['design', 'asset', id], queryFn: () => api.get<DesignAssetDetail>(`/api/design/assets/${id}`) });
+  const [form, setForm] = useState<{ name: string; tags: string; note: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const a = q.data;
+  const f = form ?? (a ? { name: a.name, tags: a.tags.join('，'), note: a.note } : null);
+  const refresh = () => void qc.invalidateQueries({ queryKey: ['design'] });
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      toast({ tone: 'success', title: ok });
+      setForm(null);
+    } catch (e) {
+      toast({ tone: 'error', title: errorMessage(e) });
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  return (
+    <Dialog open onClose={onClose} title={a?.name ?? '素材'} width="max-w-3xl">
+      {q.isPending || !a || !f ? (
+        <Skeleton className="h-64" />
+      ) : (
+        <div className="space-y-4" data-testid="design-asset-dialog">
+          <div className="flex aspect-[16/7] items-center justify-center overflow-hidden rounded-lg bg-paper-2">
+            <Preview versionId={a.latest.id} kind={a.kind} mime={a.latest.mime} />
+          </div>
+          {a.usedBy.length > 0 && (
+            <Notice tone="info" title={`正在用：${a.usedBy.map((u) => u.slot).join('、')}`}>
+              在用的素材不能归档；要换在「用途」页签里换。
+            </Notice>
+          )}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="名字" htmlFor="design-name">
+              <Input id="design-name" value={f.name} onChange={(e) => setForm({ ...f, name: e.target.value })} />
+            </Field>
+            <Field label="标签" htmlFor="design-tags" hint="用逗号隔开，最多 10 个">
+              <Input id="design-tags" value={f.tags} onChange={(e) => setForm({ ...f, tags: e.target.value })} />
+            </Field>
+          </div>
+          <Field label={a.kind === 'font' ? '授权说明' : '说明'} htmlFor="design-note">
+            <Textarea id="design-note" rows={2} value={f.note} onChange={(e) => setForm({ ...f, note: e.target.value })} />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="primary"
+              loading={busy}
+              disabled={!form}
+              onClick={() =>
+                void run(
+                  () =>
+                    api.put(`/api/design/assets/${a.id}`, {
+                      name: f.name,
+                      tags: f.tags
+                        .split(/[,，、\s]+/)
+                        .map((t) => t.trim())
+                        .filter(Boolean)
+                        .slice(0, 10),
+                      note: f.note,
+                    }),
+                  '已保存',
+                )
+              }
+            >
+              保存
+            </Button>
+            {!a.archived && (
+              <Button icon={<Upload className="size-4" />} loading={busy} onClick={() => input.current?.click()} data-testid="design-new-version">
+                传新版（编号不变）
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
+              loading={busy}
+              onClick={() => void run(() => api.post(`/api/design/assets/${a.id}/archive`, { archived: !a.archived }), a.archived ? '已恢复' : '已归档')}
+            >
+              {a.archived ? '恢复' : '归档'}
+            </Button>
+            <a className="tap relative inline-flex h-9 items-center rounded-md px-3 text-[13px] font-semibold text-pine hover:underline" href={designFileUrl(a.latest.id)} download={a.name}>
+              下载这一版
+            </a>
+            <input
+              ref={input}
+              type="file"
+              hidden
+              accept={ACCEPT[a.kind]}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) void run(() => uploadFile(a.kind, file, { assetId: a.id }), '已加新版');
+              }}
+            />
+          </div>
+          <div>
+            <p className="mb-1 text-[12.5px] font-bold text-ink-3">版本（新的在前）</p>
+            <ol className="divide-y divide-line rounded-lg border border-line text-[12.5px]">
+              {a.versions.map((v) => (
+                <li key={v.id} className="flex flex-wrap items-center gap-x-3 px-3 py-2">
+                  <span className="font-semibold text-ink">第 {v.versionNo} 版</span>
+                  <span className="text-ink-3">{v.mime}</span>
+                  <span className="text-ink-3">{mb(v.sizeBytes)}</span>
+                  {v.width && v.height && <span className="text-ink-3">{`${v.width}×${v.height}`}</span>}
+                  {v.fontFamily && <span className="text-ink-3">字族：{v.fontFamily}</span>}
+                  <span className="ml-auto text-ink-3">
+                    {v.createdByName} · {formatDateTime(v.createdAt)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}
