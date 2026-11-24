@@ -96,7 +96,8 @@ function useAssign() {
   const toast = useToast();
   const [pending, setPending] = useState<PendingAssign | null>(readPending);
   const [busy, setBusy] = useState(false);
-  const send = async (p: PendingAssign) => {
+  /** retry：从「结果待确认」里原样重提（第一次提交被明确拒绝才清本机记录；重提被拒不能断定原来那次不会生效，留着，查回或确认作废） */
+  const send = async (p: PendingAssign, retry = false) => {
     // 先在本机记下这一笔（编号与内容），记不下就不发（AGENTS.md「结果待确认」）
     if (!writePending(p)) {
       toast({ tone: 'error', title: '这台电脑存不了本机记录（浏览器设置或隐私模式），没有发出去；换一台或改设置再试' });
@@ -110,8 +111,8 @@ function useAssign() {
       setPending(null);
       toast({ tone: 'success', title: '已换好，各处下次刷新时用上' });
     } catch (e) {
-      // 明确被拒的（别人先换过、版本不对……）：不会生效，清掉本机记录
-      if (e instanceof ApiError) {
+      // 第一次提交就被明确拒绝（别人先换过、版本不对……）：不会生效，清掉本机记录；重提被拒的留着（Codex 审查）
+      if (e instanceof ApiError && !retry) {
         writePending(null);
         setPending(null);
       }
@@ -122,12 +123,50 @@ function useAssign() {
     }
   };
   const assign = (slot: DesignSlot, from: number | null, to: number | null, reason = '') => send({ slot, body: { versionId: to, fromVersionId: from, opKey: uuid(), reason } });
-  return { assign, pending, resend: () => pending && send(pending), busy };
+  const clear = () => {
+    writePending(null);
+    setPending(null);
+    void qc.invalidateQueries({ queryKey: ['design'] });
+  };
+  /** 查回（只读）：换上了的清掉记录；查不到不等于没生效，只能原样重提或确认作废 */
+  const lookup = async () => {
+    if (!pending) return;
+    setBusy(true);
+    try {
+      const r = await api.get<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}`);
+      if (r.found) {
+        clear();
+        toast({ tone: 'success', title: '已查回：这一笔已经换好了' });
+      } else if (r.abandoned) {
+        clear();
+        toast({ tone: 'info', title: '这一笔已经确认作废，没有换' });
+      } else toast({ tone: 'info', title: '还查不到这一笔', body: '查不到不等于没生效：可以原样重提，或确认作废后重新操作' });
+    } catch (e) {
+      toast({ tone: 'error', title: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  /** 确认作废：服务端在用途锁里登记，之后原请求晚到也不换；已经换了的给结果 */
+  const abandon = async () => {
+    if (!pending) return;
+    setBusy(true);
+    try {
+      const r = await api.post<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}/abandon`, { slot: pending.slot });
+      clear();
+      toast({ tone: r.found ? 'success' : 'info', title: r.found ? '这一笔其实已经换好了' : '已确认作废：原来那一笔不会再换，可以重新操作' });
+    } catch (e) {
+      toast({ tone: 'error', title: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { assign, pending, resend: () => pending && send(pending, true), lookup, abandon, busy };
 }
 
 function SlotsPane() {
   const q = useQuery({ queryKey: keys.slots, queryFn: () => api.get<DesignSlotState[]>('/api/design/slots') });
-  const { assign, pending, resend, busy } = useAssign();
+  const { assign, pending, resend, lookup, abandon, busy } = useAssign();
   const [picking, setPicking] = useState<DesignSlotState | null>(null);
   if (q.isPending) return <Skeleton className="h-64" />;
   if (q.error) return <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
@@ -139,12 +178,20 @@ function SlotsPane() {
           title="上一次切换没收到结果"
           data-testid="design-assign-pending"
           action={
-            <Button loading={busy} onClick={() => void resend()}>
-              原样再提交一次
-            </Button>
+            <span className="flex flex-wrap gap-2">
+              <Button size="sm" loading={busy} onClick={() => void lookup()} data-testid="design-assign-lookup">
+                查回
+              </Button>
+              <Button size="sm" variant="primary" loading={busy} onClick={() => void resend()}>
+                原样再提交一次
+              </Button>
+              <Button size="sm" variant="ghost" loading={busy} onClick={() => void abandon()} data-testid="design-assign-abandon">
+                确认作废
+              </Button>
+            </span>
           }
         >
-          同一个操作编号再提交不会换两次；已经换好的会直接显示结果。
+          同一个操作编号再提交不会换两次；已经换好的会直接显示结果。不要了就「确认作废」，之后原来那一笔晚到也不会换。
         </Notice>
       )}
       <div className="grid gap-4 lg:grid-cols-2">

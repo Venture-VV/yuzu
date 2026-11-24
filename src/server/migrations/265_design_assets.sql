@@ -56,3 +56,13 @@ BEGIN
 END $$;
 CREATE TRIGGER design_asset_versions_guard BEFORE UPDATE OR DELETE ON design_asset_versions FOR EACH ROW EXECUTE FUNCTION yuzu_design_append_only();
 CREATE TRIGGER design_slot_assignments_guard BEFORE UPDATE OR DELETE ON design_slot_assignments FOR EACH ROW EXECUTE FUNCTION yuzu_design_append_only();
+
+-- 切换的「确认作废」（Codex 审查）：结果不确定的一笔，查回没有、员工确认不要了，就登记这个操作编号；
+-- 之后原请求晚到也不会换（切换在同一把用途锁里先查这张表）。只追加
+CREATE TABLE design_assign_fences (
+  op_key      uuid PRIMARY KEY,
+  slot        text NOT NULL,
+  staff_id    bigint NOT NULL REFERENCES staff (id),
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER design_assign_fences_guard BEFORE UPDATE OR DELETE ON design_assign_fences FOR EACH ROW EXECUTE FUNCTION yuzu_design_append_only();

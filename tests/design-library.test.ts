@@ -84,6 +84,23 @@ describe('素材库', () => {
     expect((await assign(designer, 'portal.banner', v2, null)).body.error.code).toBe('DESIGN_ARCHIVED');
   });
 
+  it('结果不确定的切换：查回、确认作废后原请求晚到也不换；已经换了的作废给结果', async () => {
+    const img = (await upload(ctx.app, designer, 'kind=image&name=横幅三', solidPng(0x11, 0x22, 0x33))).body as { latest: { id: number } };
+    const now = ((await api(ctx.app, clerk, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner'] ?? null;
+    const lost = randomUUID();
+    expect((await api(ctx.app, designer, 'GET', `/api/design/ops/${lost}`)).body).toEqual({ found: false, abandoned: false });
+    expect((await api(ctx.app, designer, 'POST', `/api/design/ops/${lost}/abandon`, { slot: 'portal.banner' })).body).toEqual({ found: false, abandoned: true });
+    // 原请求晚到：拒绝，用途不变
+    expect((await assign(designer, 'portal.banner', img.latest.id, now, lost)).body.error.code).toBe('OP_ABANDONED');
+    expect(((await api(ctx.app, clerk, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner'] ?? null).toBe(now);
+    // 已经换了的：作废给「已换好」
+    const done = randomUUID();
+    expect((await assign(designer, 'portal.banner', img.latest.id, now, done)).status).toBe(200);
+    expect((await api(ctx.app, designer, 'POST', `/api/design/ops/${done}/abandon`, { slot: 'portal.banner' })).body).toEqual({ found: true, abandoned: false });
+    expect((await api(ctx.app, designer, 'GET', `/api/design/ops/${done}`)).body.found).toBe(true);
+    expect((await assign(designer, 'portal.banner', null, img.latest.id)).status).toBe(200);
+  });
+
   it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {
     const font = ((await api(ctx.app, designer, 'GET', '/api/design/assets?kind=font')).body as { latest: { id: number } }[])[0]!;
     expect((await assign(designer, 'emenu.font.en', font.latest.id, null)).status).toBe(200);

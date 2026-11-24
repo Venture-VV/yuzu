@@ -346,6 +346,9 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
       await setTxTimeouts(tx);
       // 同一个用途的切换排队（与原样重提的查找串行）
       await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${slot}`}))`;
+      // 这个编号已经确认作废：原请求晚到也不换
+      const [fenced] = await tx<{ opKey: string }[]>`SELECT op_key FROM design_assign_fences WHERE op_key = ${input.opKey}`;
+      if (fenced) throw conflict('OP_ABANDONED', '这一笔已经确认作废，没有换；要换请重新操作');
       const [done] = await tx<{ slot: string; versionId: number | null }[]>`SELECT slot, version_id FROM design_slot_assignments WHERE op_key = ${input.opKey}`;
       if (done) {
         if (done.slot !== slot || (done.versionId === null ? null : Number(done.versionId)) !== input.versionId) throw conflict('IDEMPOTENCY_CONFLICT', '这个操作编号已用于另一次切换');
@@ -356,7 +359,9 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
       if (now !== input.fromVersionId) throw conflict('SLOT_CHANGED', '这个用途刚被别人换过，请刷新后再看');
       if (input.versionId !== null) {
         const [v] = await tx<{ kind: DesignAssetKind; archivedAt: string | null }[]>`
-          SELECT a.kind, a.archived_at FROM design_asset_versions v JOIN design_assets a ON a.id = v.asset_id WHERE v.id = ${input.versionId}`;
+          SELECT a.kind, a.archived_at FROM design_asset_versions v JOIN design_assets a ON a.id = v.asset_id WHERE v.id = ${input.versionId}
+          FOR SHARE OF a`;
+        // 锁住素材（共享锁，与归档的 FOR UPDATE 互斥，Codex 审查）：不会一边换上、一边被归档
         if (!v) throw notFound('素材版本不存在');
         if (v.kind !== DESIGN_SLOTS[slot].kind) throw unprocessable('DESIGN_KIND_MISMATCH', `「${DESIGN_SLOTS[slot].label}」只能用${DESIGN_KIND_LABELS[DESIGN_SLOTS[slot].kind]}`);
         if (v.archivedAt) throw unprocessable('DESIGN_ARCHIVED', '素材已归档，先恢复再用');
@@ -420,6 +425,27 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   app.post('/api/design/slots/:slot/assign', { preHandler: manage }, async (req) => {
     const { slot } = parse(z.object({ slot: z.string().max(60) }), req.params);
     return assign(deps, slot, req.body, req.actor.id, req.ip);
+  });
+
+  // 切换结果不确定时：按操作编号查回（只读；查不到不等于没生效）与确认作废（在用途锁里：已经换了的给结果，没换的登记作废）
+  const OpKeyParam = z.object({ key: z.uuid('操作编号格式不正确') });
+  app.get('/api/design/ops/:key', { preHandler: manage }, async (req) => {
+    const { key } = parse(OpKeyParam, req.params);
+    const [done] = await sql<{ slot: string }[]>`SELECT slot FROM design_slot_assignments WHERE op_key = ${key}`;
+    const [fenced] = await sql<{ slot: string }[]>`SELECT slot FROM design_assign_fences WHERE op_key = ${key}`;
+    return { found: !!done, abandoned: !!fenced };
+  });
+  app.post('/api/design/ops/:key/abandon', { preHandler: manage }, async (req) => {
+    const { key } = parse(OpKeyParam, req.params);
+    const { slot } = parse(z.object({ slot: z.enum(DESIGN_SLOT_KEYS as [DesignSlot, ...DesignSlot[]]) }), req.body);
+    return sql.begin(async (tx) => {
+      await setTxTimeouts(tx);
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${slot}`}))`;
+      const [done] = await tx<{ slot: string }[]>`SELECT slot FROM design_slot_assignments WHERE op_key = ${key}`;
+      if (done) return { found: true, abandoned: false };
+      await tx`INSERT INTO design_assign_fences (op_key, slot, staff_id) VALUES (${key}, ${slot}, ${req.actor.id}) ON CONFLICT (op_key) DO NOTHING`;
+      return { found: false, abandoned: true };
+    });
   });
 
   // 各处读「现在用哪一版」与文件：登录了就能看（门户横幅、大屏视频、平板字体都要）；文件按版本号长期缓存（版本只追加、内容不变）
