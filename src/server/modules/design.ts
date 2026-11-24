@@ -331,14 +331,22 @@ const EditInput = z.object({
   note: z.string().trim().max(500).default(''),
 });
 
-const ArchiveInput = z.object({ archived: z.boolean() });
+/**
+ * 归档 / 恢复带「页面看到的这份素材的最后修改时间」（Codex 审查）：素材这一行在那之后改过（归档、恢复、改名、加版）就拒绝 ASSET_CHANGED。
+ * 结果不确定（超时、服务器出错）时原请求只可能在原来的样子上生效一次：之后任何改动都让它作废，晚到的原请求不会盖掉后来的选择；
+ * 页面查回这份素材，已经是想要的样子就算成了，不是就照现在的样子再选
+ */
+const ArchiveInput = z.object({ archived: z.boolean(), expectedUpdatedAt: z.iso.datetime({ offset: true, message: '缺少页面看到的修改时间，请刷新后再操作' }) });
 
 async function setArchived(deps: Deps, id: number, raw: unknown, staffId: number, ip?: string) {
-  const { archived } = parse(ArchiveInput, raw);
+  const { archived, expectedUpdatedAt } = parse(ArchiveInput, raw);
   await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
-    const [a] = await tx<{ archivedAt: string | null }[]>`SELECT archived_at FROM design_assets WHERE id = ${id} FOR UPDATE`;
+    const [a] = await tx<{ archivedAt: string | null; same: boolean }[]>`
+      SELECT archived_at, date_trunc('milliseconds', updated_at) = date_trunc('milliseconds', ${expectedUpdatedAt}::timestamptz) AS same
+      FROM design_assets WHERE id = ${id} FOR UPDATE`;
     if (!a) throw notFound('素材不存在');
+    if (!a.same) throw conflict('ASSET_CHANGED', '这份素材刚被改过（归档、恢复、改名或加了新版），刷新后再看');
     if (archived) {
       const current = await currentSlots(tx);
       const used = Object.entries(current).filter(([, v]) => v !== null);

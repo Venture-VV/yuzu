@@ -13,6 +13,7 @@ import { api, login, PASSWORD, setup, type TestContext } from './helpers';
 
 let ctx: TestContext;
 let designer: string;
+let designer2: string;
 let clerk: string;
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP8z8DwnxEJMAIAJF4C/3FpsJcAAAAASUVORK5CYII=', 'base64');
@@ -31,6 +32,8 @@ beforeAll(async () => {
   ctx = await setup();
   await createStaff(ctx.sql, { username: 'artist', displayName: '设计师', role: 'designer', password: PASSWORD, mustChangePassword: false });
   designer = await login(ctx.app, 'artist');
+  await createStaff(ctx.sql, { username: 'artist2', displayName: '设计师二', role: 'designer', password: PASSWORD, mustChangePassword: false });
+  designer2 = await login(ctx.app, 'artist2');
   clerk = ctx.clerk;
 }, 120_000);
 afterAll(async () => {
@@ -77,11 +80,19 @@ describe('素材库', () => {
     const slots = (await api(ctx.app, designer, 'GET', '/api/design/slots')).body as { slot: string; current: { versionId: number } | null; newerVersionId: number | null }[];
     expect(slots.find((s) => s.slot === 'portal.banner')).toMatchObject({ current: { versionId: v1 }, newerVersionId: v2 });
     // 在用的不能归档
-    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true })).status).toBeGreaterThanOrEqual(400);
+    const seen = async () => ((await api(ctx.app, designer, 'GET', `/api/design/assets/${a.id}`)).body as { updatedAt: string }).updatedAt;
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: await seen() })).status).toBeGreaterThanOrEqual(400);
     // 切回不用素材：门户不显示横幅；之后可以归档
     expect((await assign(designer, 'portal.banner', null, v1)).status).toBe(200);
     expect((await api(ctx.app, clerk, 'GET', '/api/design/current')).body['portal.banner']).toBeNull();
-    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true })).status).toBe(200);
+    // 归档带页面看到的修改时间：之后改过（这里改了名字）就拒绝；用新的时间才成。结果不确定的原请求晚到也不生效（时间已经变了）
+    const stale = await seen();
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await api(ctx.app, designer, 'PUT', `/api/design/assets/${a.id}`, { name: '横幅改名', tags: [], note: '' })).status).toBe(200);
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: stale })).body.error.code).toBe('ASSET_CHANGED');
+    const fresh = await seen();
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: fresh })).status).toBe(200);
+    expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: fresh })).body.error.code).toBe('ASSET_CHANGED');
     // 归档的不能再设
     expect((await assign(designer, 'portal.banner', v2, null)).body.error.code).toBe('DESIGN_ARCHIVED');
   });
@@ -130,7 +141,8 @@ describe('素材库', () => {
 
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
     const png = solidPng(0x44, 0x55, 0x66);
-    const [a, b] = await Promise.all([upload(ctx.app, designer, 'kind=image&name=并发一', png), upload(ctx.app, designer, 'kind=image&name=并发二', png)]);
+    // 两位设计师各传一次（同一个人同时只能传一个，Codex 审查）
+    const [a, b] = await Promise.all([upload(ctx.app, designer, 'kind=image&name=并发一', png), upload(ctx.app, designer2, 'kind=image&name=并发二', png)]);
     expect([a.status, b.status].every((x) => x === 201)).toBe(true);
     expect(a.body.id).toBe(b.body.id);
   });

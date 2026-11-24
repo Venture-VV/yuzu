@@ -497,6 +497,24 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
   const a = q.data;
   const f = form ?? (a ? { name: a.name, tags: a.tags.join('，'), note: a.note } : null);
   const refresh = () => void qc.invalidateQueries({ queryKey: ['design'] });
+  // 归档 / 恢复带页面看到的修改时间（服务端对不上拒绝 ASSET_CHANGED）：没成或结果不确定时查回这份素材——
+  // 已经是想要的样子就算成了（原请求生效过），不是就照现在的样子显示、再选；原请求晚到也不会盖掉之后的改动
+  const archive = async (asset: DesignAssetDetail, target: boolean) => {
+    const ok = target ? '已归档' : '已恢复';
+    setBusy(true);
+    try {
+      await api.post(`/api/design/assets/${asset.id}/archive`, { archived: target, expectedUpdatedAt: asset.updatedAt });
+      toast({ tone: 'success', title: ok });
+    } catch (e) {
+      const now = await q.refetch().catch(() => null);
+      if (now?.data && now.data.archived === target) toast({ tone: 'success', title: ok });
+      else if (now?.data) toast({ tone: 'error', title: errorMessage(e), body: '已按现在的样子刷新，看过再操作' });
+      else toast({ tone: 'error', title: errorMessage(e), body: '查不到现在的样子：稍后刷新看一下是否已生效，再决定要不要重做' });
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
     try {
@@ -565,12 +583,7 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
                 传新版（编号不变）
               </Button>
             )}
-            <Button
-              variant="ghost"
-              icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-              loading={busy}
-              onClick={() => void run(() => api.post(`/api/design/assets/${a.id}/archive`, { archived: !a.archived }), a.archived ? '已恢复' : '已归档')}
-            >
+            <Button variant="ghost" icon={a.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />} loading={busy} onClick={() => void archive(a, !a.archived)}>
               {a.archived ? '恢复' : '归档'}
             </Button>
             <a className="tap relative inline-flex h-9 items-center rounded-md px-3 text-[13px] font-semibold text-pine hover:underline" href={designFileUrl(a.latest.id)} download={a.name}>
