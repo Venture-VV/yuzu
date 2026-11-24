@@ -253,6 +253,8 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
   if (q.kind === 'font' && q.assetId === undefined && !q.note) throw unprocessable('DESIGN_FONT_LICENSE', '字体请写授权说明（哪家的、授权范围），商业字体没有授权不要上传');
   const assetId = await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
+    // 同一个文件的上传排队（Codex 审查）：按内容摘要取事务级咨询锁，查重与新建在同一把锁里——重传、两人同时传同一个文件都只建一份
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_sha:${file.sha256}`}))`;
     let id: number;
     if (q.assetId !== undefined) {
       const [a] = await tx<{ kind: DesignAssetKind; archivedAt: string | null }[]>`SELECT kind, archived_at FROM design_assets WHERE id = ${q.assetId} FOR UPDATE`;

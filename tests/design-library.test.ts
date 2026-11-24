@@ -101,6 +101,13 @@ describe('素材库', () => {
     expect((await assign(designer, 'portal.banner', null, img.latest.id)).status).toBe(200);
   });
 
+  it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
+    const png = solidPng(0x44, 0x55, 0x66);
+    const [a, b] = await Promise.all([upload(ctx.app, designer, 'kind=image&name=并发一', png), upload(ctx.app, designer, 'kind=image&name=并发二', png)]);
+    expect([a.status, b.status].every((x) => x === 201)).toBe(true);
+    expect(a.body.id).toBe(b.body.id);
+  });
+
   it('平板菜单英文字体：设了用途就用素材库的，后台显示来源；切回不用素材照旧读 brand-fonts 目录', async () => {
     const font = ((await api(ctx.app, designer, 'GET', '/api/design/assets?kind=font')).body as { latest: { id: number } }[])[0]!;
     expect((await assign(designer, 'emenu.font.en', font.latest.id, null)).status).toBe(200);

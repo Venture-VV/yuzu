@@ -478,7 +478,9 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
   };
   return (
     <Dialog open onClose={onClose} title={a?.name ?? '素材'} width="max-w-3xl">
-      {q.isPending || !a || !f ? (
+      {q.error && !a ? (
+        <LoadFailed title="素材详情没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />
+      ) : q.isPending || !a || !f ? (
         <Skeleton className="h-64" />
       ) : (
         <div className="space-y-4" data-testid="design-asset-dialog">
