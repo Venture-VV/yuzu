@@ -88,7 +88,10 @@ describe('素材库', () => {
     // 归档带页面看到的修改时间：之后改过（这里改了名字）就拒绝；用新的时间才成。结果不确定的原请求晚到也不生效（时间已经变了）
     const stale = await seen();
     await new Promise((r) => setTimeout(r, 5));
-    expect((await api(ctx.app, designer, 'PUT', `/api/design/assets/${a.id}`, { name: '横幅改名', tags: [], note: '' })).status).toBe(200);
+    // 改名字也带看到的修改时间：拿旧的被拒（晚到的原请求不盖掉之后的修改），拿新的才成
+    expect((await api(ctx.app, designer, 'PUT', `/api/design/assets/${a.id}`, { name: '横幅改名', tags: [], note: '', expectedUpdatedAt: stale })).status).toBe(200);
+    expect((await api(ctx.app, designer, 'PUT', `/api/design/assets/${a.id}`, { name: '横幅又改', tags: [], note: '', expectedUpdatedAt: stale })).body.error.code).toBe('ASSET_CHANGED');
+    expect(((await api(ctx.app, designer, 'GET', `/api/design/assets/${a.id}`)).body as { name: string }).name).toBe('横幅改名');
     expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: stale })).body.error.code).toBe('ASSET_CHANGED');
     const fresh = await seen();
     expect((await api(ctx.app, designer, 'POST', `/api/design/assets/${a.id}/archive`, { archived: true, expectedUpdatedAt: fresh })).status).toBe(200);
@@ -137,6 +140,18 @@ describe('素材库', () => {
     }
     // 占位放掉了：接着能传
     expect((await upload(ctx.app, designer, 'kind=image&name=没超额', solidPng(0x90, 0x91, 0x92))).status).toBe(201);
+  });
+
+  it('素材列表按编号从新到旧分页（before 往前翻），按名字、标签搜（Codex 审查：不再截到 500 条）', async () => {
+    const made: number[] = [];
+    for (const [i, n] of ['翻页甲', '翻页乙', '翻页丙'].entries())
+      made.push(((await upload(ctx.app, designer, `kind=image&name=${encodeURIComponent(n)}`, solidPng(0x30 + i, 0x31, 0x32))).body as { id: number }).id);
+    const first = (await api(ctx.app, designer, 'GET', '/api/design/assets?kind=image&q=翻页')).body as { id: number; name: string }[];
+    expect(first.map((x) => x.name)).toEqual(['翻页丙', '翻页乙', '翻页甲']);
+    const older = (await api(ctx.app, designer, 'GET', `/api/design/assets?kind=image&q=${encodeURIComponent('翻页')}&before=${made[2]}`)).body as { name: string }[];
+    expect(older.map((x) => x.name)).toEqual(['翻页乙', '翻页甲']);
+    // 搜的字里有 % 不当通配符
+    expect((await api(ctx.app, designer, 'GET', `/api/design/assets?kind=image&q=${encodeURIComponent('%')}`)).body).toEqual([]);
   });
 
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {

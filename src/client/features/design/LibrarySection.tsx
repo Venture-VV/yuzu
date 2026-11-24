@@ -5,7 +5,7 @@
 // 切换带操作编号：先在本机记下这一笔再发，结果不确定时原样重提（同一个编号不会换两次，AGENTS.md「结果待确认」）。
 
 import { useRef, useState, type DragEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, ArrowLeftRight, Film, Image as ImageIcon, RotateCcw, Type, Upload } from 'lucide-react';
 import { DESIGN_KIND_LABELS, DESIGN_LIMITS, designFileUrl, type DesignAsset, type DesignAssetDetail, type DesignAssetKind, type DesignSlot, type DesignSlotState } from '@shared/design';
 import { api, ApiError, errorMessage } from '../../lib/api';
@@ -21,7 +21,32 @@ const TABS = [
   { key: 'slots', label: '用途' },
   { key: 'assets', label: '素材' },
 ];
-const keys = { slots: ['design', 'slots'] as const, assets: (kind: string, archived: boolean) => ['design', 'assets', kind, archived] as const };
+const keys = { slots: ['design', 'slots'] as const, assets: (kind: string, archived: boolean, search: string) => ['design', 'assets', kind, archived, search] as const };
+/** 与服务端 DESIGN_PAGE_SIZE 一致：一页满了才可能还有更早的 */
+const PAGE_SIZE = 60;
+
+/** 素材列表：按编号从新到旧一页 60 条，「加载更早的」往前翻；可按名字、标签搜（Codex 审查：不再一次截到 500 条） */
+function useAssetList(kind: DesignAssetKind, archived: boolean, search: string) {
+  const q = useInfiniteQuery({
+    queryKey: keys.assets(kind, archived, search),
+    queryFn: ({ pageParam }) =>
+      api.get<DesignAsset[]>(`/api/design/assets?kind=${kind}&archived=${archived ? 1 : 0}${search ? `&q=${encodeURIComponent(search)}` : ''}${pageParam ? `&before=${pageParam}` : ''}`),
+    initialPageParam: 0,
+    getNextPageParam: (last) => (last.length >= PAGE_SIZE ? last[last.length - 1]!.id : undefined),
+  });
+  return { ...q, items: q.data?.pages.flat() ?? [] };
+}
+
+function MoreAssets({ q }: { q: ReturnType<typeof useAssetList> }) {
+  if (!q.hasNextPage) return null;
+  return (
+    <div className="pt-2 text-center">
+      <Button size="sm" variant="ghost" loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} data-testid="design-assets-more">
+        加载更早的
+      </Button>
+    </div>
+  );
+}
 const KIND_ICON = { font: Type, image: ImageIcon, video: Film } as const;
 const ACCEPT: Record<DesignAssetKind, string> = { font: '.woff2,.woff,.otf,.ttf', image: 'image/png,image/jpeg,image/webp,image/svg+xml', video: 'video/mp4,video/webm' };
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(n < 1024 * 1024 ? 2 : 1)} MB`;
@@ -285,18 +310,20 @@ function SlotsPane() {
 }
 
 function PickDialog({ slot, onClose, onPick }: { slot: DesignSlotState; onClose: () => void; onPick: (versionId: number) => void }) {
-  const q = useQuery({ queryKey: keys.assets(slot.kind, false), queryFn: () => api.get<DesignAsset[]>(`/api/design/assets?kind=${slot.kind}`) });
+  const [search, setSearch] = useState('');
+  const q = useAssetList(slot.kind, false, search.trim());
   return (
     <Dialog open onClose={onClose} title={`「${slot.label}」换成哪一份`} width="max-w-3xl">
+      <Input className="mb-3" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="按名字或标签搜" aria-label="搜素材" data-testid="design-pick-search" />
       {q.isPending ? (
         <Skeleton className="h-40" />
       ) : q.error ? (
         <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />
-      ) : q.data.length === 0 ? (
-        <p className="text-[13px] text-ink-3">素材库里还没有{DESIGN_KIND_LABELS[slot.kind]}：先到「素材」页签上传。</p>
+      ) : q.items.length === 0 ? (
+        <p className="text-[13px] text-ink-3">{search.trim() ? '没有搜到' : `素材库里还没有${DESIGN_KIND_LABELS[slot.kind]}：先到「素材」页签上传。`}</p>
       ) : (
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3" data-testid="design-pick-list">
-          {q.data.map((a) => (
+          {q.items.map((a) => (
             <li key={a.id}>
               <button
                 type="button"
@@ -316,6 +343,7 @@ function PickDialog({ slot, onClose, onPick }: { slot: DesignSlotState; onClose:
           ))}
         </ul>
       )}
+      <MoreAssets q={q} />
     </Dialog>
   );
 }
@@ -376,7 +404,8 @@ function AssetsPane() {
   const [license, setLicense] = useState('');
   const [drag, setDrag] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const q = useQuery({ queryKey: keys.assets(kind, archived), queryFn: () => api.get<DesignAsset[]>(`/api/design/assets?kind=${kind}&archived=${archived ? 1 : 0}`) });
+  const [search, setSearch] = useState('');
+  const q = useAssetList(kind, archived, search.trim());
   const send = async (files: FileList | File[]) => {
     if (kind === 'font' && !license.trim()) {
       toast({ tone: 'error', title: '字体请先写授权说明（哪家的、授权范围）' });
@@ -411,6 +440,7 @@ function AssetsPane() {
             { value: 'archived', label: '已归档' },
           ]}
         />
+        <Input className="w-56" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="按名字或标签搜" aria-label="搜素材" data-testid="design-assets-search" />
       </div>
       <div
         className={cn('rounded-xl border-2 border-dashed p-5 text-center transition-colors', drag ? 'border-pine bg-pine-tint/40' : 'border-line-strong bg-card')}
@@ -454,11 +484,11 @@ function AssetsPane() {
         <Skeleton className="h-48" />
       ) : q.error ? (
         <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />
-      ) : q.data.length === 0 ? (
-        <p className="py-8 text-center text-[13px] text-ink-3">{archived ? '没有归档的' : `还没有${DESIGN_KIND_LABELS[kind]}`}</p>
+      ) : q.items.length === 0 ? (
+        <p className="py-8 text-center text-[13px] text-ink-3">{search.trim() ? '没有搜到' : archived ? '没有归档的' : `还没有${DESIGN_KIND_LABELS[kind]}`}</p>
       ) : (
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4" data-testid="design-asset-grid">
-          {q.data.map((a) => (
+          {q.items.map((a) => (
             <li key={a.id}>
               <button
                 type="button"
@@ -482,6 +512,7 @@ function AssetsPane() {
           ))}
         </ul>
       )}
+      <MoreAssets q={q} />
       {open !== null && <AssetDialog id={open} onClose={() => setOpen(null)} />}
     </div>
   );
@@ -510,6 +541,35 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
       if (now?.data && now.data.archived === target) toast({ tone: 'success', title: ok });
       else if (now?.data) toast({ tone: 'error', title: errorMessage(e), body: '已按现在的样子刷新，看过再操作' });
       else toast({ tone: 'error', title: errorMessage(e), body: '查不到现在的样子：稍后刷新看一下是否已生效，再决定要不要重做' });
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  // 改名字、标签、说明同样带页面看到的修改时间（Codex 审查）：没成或结果不确定时查回——已经是填的样子就算成了；
+  // 不是就留着填的内容、提示刷新过，再点保存用新的修改时间；晚到的原请求遇到之后的修改会被拒绝，不会盖掉
+  const saveMeta = async (asset: DesignAssetDetail, form: { name: string; tags: string; note: string }) => {
+    const body = {
+      name: form.name.trim(),
+      tags: form.tags
+        .split(/[,，、\s]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 10),
+      note: form.note.trim(),
+    };
+    setBusy(true);
+    try {
+      await api.put(`/api/design/assets/${asset.id}`, { ...body, expectedUpdatedAt: asset.updatedAt });
+      toast({ tone: 'success', title: '已保存' });
+      setForm(null);
+    } catch (e) {
+      const now = (await q.refetch().catch(() => null))?.data;
+      if (now && now.name === body.name && now.note === body.note && now.tags.join('\n') === body.tags.join('\n')) {
+        toast({ tone: 'success', title: '已保存' });
+        setForm(null);
+      } else if (now) toast({ tone: 'error', title: errorMessage(e), body: '已取回现在的样子；填的内容还留着，核对后再点保存' });
+      else toast({ tone: 'error', title: errorMessage(e), body: '查不到现在的样子：稍后再看是否已保存，再决定要不要重做' });
     } finally {
       setBusy(false);
       refresh();
@@ -556,26 +616,7 @@ function AssetDialog({ id, onClose }: { id: number; onClose: () => void }) {
             <Textarea id="design-note" rows={2} value={f.note} onChange={(e) => setForm({ ...f, note: e.target.value })} />
           </Field>
           <div className="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              loading={busy}
-              disabled={!form}
-              onClick={() =>
-                void run(
-                  () =>
-                    api.put(`/api/design/assets/${a.id}`, {
-                      name: f.name,
-                      tags: f.tags
-                        .split(/[,，、\s]+/)
-                        .map((t) => t.trim())
-                        .filter(Boolean)
-                        .slice(0, 10),
-                      note: f.note,
-                    }),
-                  '已保存',
-                )
-              }
-            >
+            <Button variant="primary" loading={busy} disabled={!form} onClick={() => void saveMeta(a, f)}>
               保存
             </Button>
             {!a.archived && (

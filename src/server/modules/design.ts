@@ -140,7 +140,11 @@ export async function currentSlots(db: Db): Promise<DesignCurrent> {
   return map;
 }
 
-async function assetsOf(db: Db, ids?: number[], f: { kind?: DesignAssetKind; archived?: boolean } = {}): Promise<DesignAsset[]> {
+/** 素材列表一页多少（Codex 审查：不再一次截到 500 条，按编号往前翻页，另可按名字、标签搜） */
+export const DESIGN_PAGE_SIZE = 60;
+
+async function assetsOf(db: Db, ids?: number[], f: { kind?: DesignAssetKind; archived?: boolean; search?: string; beforeId?: number; limit?: number } = {}): Promise<DesignAsset[]> {
+  const like = f.search ? `%${f.search.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
   const rows = await db<{ id: number; kind: DesignAssetKind; name: string; tags: string[]; note: string; archivedAt: string | null; createdAt: string; updatedAt: string; versionCount: number }[]>`
     SELECT a.id, a.kind, a.name, a.tags, a.note, a.archived_at, a.created_at, a.updated_at,
            (SELECT count(*)::int FROM design_asset_versions v WHERE v.asset_id = a.id) AS version_count
@@ -148,7 +152,9 @@ async function assetsOf(db: Db, ids?: number[], f: { kind?: DesignAssetKind; arc
     WHERE TRUE ${ids ? db`AND a.id IN ${db(ids)}` : db``}
       ${f.kind ? db`AND a.kind = ${f.kind}` : db``}
       ${f.archived === undefined ? db`` : f.archived ? db`AND a.archived_at IS NOT NULL` : db`AND a.archived_at IS NULL`}
-    ORDER BY a.updated_at DESC, a.id DESC LIMIT 500`;
+      ${like ? db`AND (a.name ILIKE ${like} OR EXISTS (SELECT 1 FROM unnest(a.tags) t WHERE t ILIKE ${like}))` : db``}
+      ${f.beforeId ? db`AND a.id < ${f.beforeId}` : db``}
+    ORDER BY a.id DESC ${f.limit ? db`LIMIT ${f.limit}` : db``}`;
   if (!rows.length) return [];
   const assetIds = rows.map((r) => Number(r.id));
   const latest = await db<VersionRow[]>`
@@ -330,6 +336,8 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
 }
 
 const EditInput = z.object({
+  /** 页面看到的最后修改时间（Codex 审查）：之后改过就拒绝 ASSET_CHANGED，结果不确定的原请求晚到不会盖掉后来的修改 */
+  expectedUpdatedAt: z.iso.datetime({ offset: true, message: '缺少页面看到的修改时间，请刷新后再改' }),
   name: z.string().trim().min(1, '请填写名字').max(60),
   tags: z.array(z.string().trim().min(1).max(20)).max(10).default([]),
   note: z.string().trim().max(500).default(''),
@@ -434,7 +442,14 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
 
 // ───────────────────────── 路由 ─────────────────────────
 
-const ListQuery = z.object({ kind: z.enum(['font', 'image', 'video']).optional(), archived: z.enum(['0', '1']).optional() });
+const ListQuery = z.object({
+  kind: z.enum(['font', 'image', 'video']).optional(),
+  archived: z.enum(['0', '1']).optional(),
+  /** 按名字或标签搜 */
+  q: z.string().trim().max(60).optional(),
+  /** 翻页：只要编号比它小的（列表按编号从新到旧） */
+  before: z.coerce.number().int().positive().optional(),
+});
 
 export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   const { sql } = deps;
@@ -443,16 +458,28 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
 
   app.get('/api/design/assets', { preHandler: manage }, async (req) => {
     const q = parse(ListQuery, req.query ?? {});
-    return assetsOf(sql, undefined, { kind: q.kind, archived: q.archived === undefined ? false : q.archived === '1' });
+    return assetsOf(sql, undefined, {
+      kind: q.kind,
+      archived: q.archived === undefined ? false : q.archived === '1',
+      search: q.q || undefined,
+      beforeId: q.before,
+      limit: DESIGN_PAGE_SIZE,
+    });
   });
   app.get('/api/design/assets/:id', { preHandler: manage }, async (req) => assetDetail(sql, parse(idParam, req.params).id));
   app.put('/api/design/assets/:id', { preHandler: manage }, async (req) => {
     const id = parse(idParam, req.params).id;
     const input = parse(EditInput, req.body);
-    const [row] = await sql<{ id: number }[]>`
-      UPDATE design_assets SET name = ${input.name}, tags = ${input.tags}, note = ${input.note}, updated_at = now() WHERE id = ${id} RETURNING id`;
-    if (!row) throw notFound('素材不存在');
-    await writeAudit(sql, { staffId: req.actor.id, action: 'design_asset_edit', targetType: 'design_asset', targetId: id, detail: input, ip: req.ip });
+    const { expectedUpdatedAt, ...change } = input;
+    await sql.begin(async (tx) => {
+      await setTxTimeouts(tx);
+      const [a] = await tx<{ same: boolean }[]>`
+        SELECT date_trunc('milliseconds', updated_at) = date_trunc('milliseconds', ${expectedUpdatedAt}::timestamptz) AS same FROM design_assets WHERE id = ${id} FOR UPDATE`;
+      if (!a) throw notFound('素材不存在');
+      if (!a.same) throw conflict('ASSET_CHANGED', '这份素材刚被改过（归档、恢复、改名或加了新版），刷新后再看');
+      await tx`UPDATE design_assets SET name = ${change.name}, tags = ${change.tags}, note = ${change.note}, updated_at = now() WHERE id = ${id}`;
+      await writeAudit(tx, { staffId: req.actor.id, action: 'design_asset_edit', targetType: 'design_asset', targetId: id, detail: change, ip: req.ip });
+    });
     return assetDetail(sql, id);
   });
   app.post('/api/design/assets/:id/archive', { preHandler: manage }, async (req) => setArchived(deps, parse(idParam, req.params).id, req.body, req.actor.id, req.ip));
