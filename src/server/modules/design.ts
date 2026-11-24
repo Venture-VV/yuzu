@@ -6,13 +6,14 @@
 // 加锁：上传只写新行（同一份素材加版本时锁素材一行）；切换先取这个用途的咨询锁再写（docs/LOCKING.md「Design 素材库」）。
 
 import { createHash } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   DESIGN_KIND_LABELS,
   DESIGN_LIMITS,
   DESIGN_SLOT_KEYS,
   DESIGN_SLOTS,
+  DESIGN_TOTAL_MAX_BYTES,
   type DesignAsset,
   type DesignAssetDetail,
   type DesignAssetKind,
@@ -21,11 +22,11 @@ import {
   type DesignSlotState,
   type DesignVersion,
 } from '@shared/design';
-import { isUniqueViolation, type Db } from '../db';
+import { isUniqueViolation, type Db, type Tx } from '../db';
 import { guardAny, sessionOnly } from '../auth/guard';
 import { writeAudit } from '../lib/audit';
 import type { Deps } from '../lib/context';
-import { badRequest, conflict, notFound, unprocessable } from '../lib/errors';
+import { AppError, badRequest, conflict, notFound, unprocessable } from '../lib/errors';
 import { setTxTimeouts } from '../lib/tx';
 import { idParam, parse } from '../lib/validate';
 import { assetHeaders, parseStudioAsset } from './studio/assets';
@@ -238,6 +239,10 @@ export async function slotFile(db: Db, slot: DesignSlot): Promise<{ versionId: n
 
 // ───────────────────────── 写 ─────────────────────────
 
+/** 上传占位：请求 id → 员工；全店同时最多 UPLOAD_SLOTS 个 */
+const UPLOAD_SLOTS = 2;
+const uploading = new Map<string, number>();
+
 const UploadQuery = z.object({
   kind: z.enum(['font', 'image', 'video']),
   /** 新素材的名字；给 assetId 时是给这份素材加一版 */
@@ -245,6 +250,26 @@ const UploadQuery = z.object({
   assetId: z.coerce.number().int().positive().optional(),
   note: z.string().trim().max(500).optional(),
 });
+
+let quotaBytes = DESIGN_TOTAL_MAX_BYTES;
+/** 只给用例：把总量上限调小，核对超限的拒绝（不用真的存 2GB） */
+export function setDesignQuotaForTest(bytes: number | null) {
+  quotaBytes = bytes ?? DESIGN_TOTAL_MAX_BYTES;
+}
+
+/** 存之前核对总量（素材库的总量咨询锁 design_quota：几次上传的核对与写入排队，不会两个一起钻过上限） */
+async function assertQuota(tx: Tx, bytes: number) {
+  await tx`SELECT pg_advisory_xact_lock(hashtext('design_quota'))`;
+  const [row] = await tx<{ used: string }[]>`SELECT coalesce(sum(size_bytes), 0)::text AS used FROM design_asset_versions`;
+  const used = Number(row!.used);
+  if (used + bytes > quotaBytes) {
+    throw new AppError(
+      413,
+      'DESIGN_QUOTA',
+      `素材库已用 ${(used / 1024 / 1024).toFixed(0)}MB，再存这个就超过 ${(quotaBytes / 1024 / 1024 / 1024).toFixed(quotaBytes < 1024 ** 3 ? 3 : 0)}GB 的上限，请找店主处理`,
+    );
+  }
+}
 
 async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: number, ip?: string): Promise<DesignAssetDetail> {
   const q = parse(UploadQuery, rawQuery ?? {});
@@ -267,6 +292,7 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
       if (same) return q.assetId;
       const [last] = await tx<{ versionNo: number }[]>`SELECT version_no FROM design_asset_versions WHERE asset_id = ${q.assetId} ORDER BY version_no DESC LIMIT 1`;
       id = q.assetId;
+      await assertQuota(tx, file.bytes.length);
       await tx`
         INSERT INTO design_asset_versions (asset_id, version_no, sha256, mime, size_bytes, data, width, height, font_family, created_by)
         VALUES (${id}, ${(last?.versionNo ?? 0) + 1}, ${file.sha256}, ${file.mime}, ${file.bytes.length}, ${file.bytes}, ${file.width}, ${file.height}, ${file.fontFamily}, ${staffId})`;
@@ -277,6 +303,7 @@ async function upload(deps: Deps, rawQuery: unknown, body: unknown, staffId: num
         SELECT v.asset_id FROM design_asset_versions v JOIN design_assets a ON a.id = v.asset_id
         WHERE v.sha256 = ${file.sha256} AND a.kind = ${q.kind} AND a.archived_at IS NULL ORDER BY v.id DESC LIMIT 1`;
       if (dup) return Number(dup.assetId);
+      await assertQuota(tx, file.bytes.length);
       const name = q.name || file.fontFamily || `${DESIGN_KIND_LABELS[q.kind]} ${new Date().toISOString().slice(0, 10)}`;
       const [row] = await tx<{ id: number }[]>`
         INSERT INTO design_assets (kind, name, note, created_by) VALUES (${q.kind}, ${name.slice(0, 60)}, ${q.note ?? ''}, ${staffId}) RETURNING id`;
@@ -416,9 +443,26 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   app.post('/api/design/assets/:id/archive', { preHandler: manage }, async (req) => setArchived(deps, parse(idParam, req.params).id, req.body, req.actor.id, req.ip));
 
   // 上传：直接传文件内容（视频几十 MB，不走 Base64）；种类、名字、给哪份素材加版放在查询参数里
+  // 正文读进来之前（onRequest）先核对登录、权限、声明的大小与占位（Codex 安全审查，与办公附件同一个做法）：
+  // 没权限的、超过这一种上限的不读正文直接拒绝；全店同时最多 2 个、同一个人同时 1 个，免得一堆 30MB 的请求同时进来把内存撑满
+  const takeSlot = async (req: FastifyRequest, reply: FastifyReply) => {
+    await manage.call(app, req, reply);
+    const kind = (req.query as { kind?: string } | undefined)?.kind;
+    const limit = kind === 'font' || kind === 'image' || kind === 'video' ? DESIGN_LIMITS[kind].maxBytes : null;
+    if (limit === null) throw badRequest('请写明素材种类（kind=font / image / video）');
+    const declared = Number(req.headers['content-length']);
+    if (!Number.isFinite(declared) || declared <= 0) throw new AppError(411, 'LENGTH_REQUIRED', '上传要带文件大小');
+    if (declared > limit) throw new AppError(413, 'DESIGN_TOO_LARGE', `${DESIGN_KIND_LABELS[kind as DesignAssetKind]}单个不能超过 ${limit / 1024 / 1024}MB`);
+    const mine = [...uploading.values()].includes(req.actor.id);
+    if (mine || uploading.size >= UPLOAD_SLOTS) throw new AppError(429, 'DESIGN_UPLOAD_BUSY', '正在上传的文件太多，等上一个传完再试');
+    uploading.set(req.id, req.actor.id);
+  };
+  const releaseSlot = async (req: FastifyRequest) => {
+    uploading.delete(req.id);
+  };
   app.register(async (sub) => {
     sub.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: DESIGN_LIMITS.video.maxBytes + 1024 }, (_req, body, done) => done(null, body));
-    sub.post('/api/design/upload', { preHandler: manage, bodyLimit: DESIGN_LIMITS.video.maxBytes + 1024 }, async (req, reply) => {
+    sub.post('/api/design/upload', { onRequest: takeSlot, onResponse: releaseSlot, onRequestAbort: releaseSlot, bodyLimit: DESIGN_LIMITS.video.maxBytes + 1024 }, async (req, reply) => {
       const r = await upload(deps, req.query, req.body, req.actor.id, req.ip);
       reply.code(201);
       return r;

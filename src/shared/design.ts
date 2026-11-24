@@ -10,6 +10,9 @@ export const DESIGN_LIMITS: Record<DesignAssetKind, { maxBytes: number; formats:
   video: { maxBytes: 30 * 1024 * 1024, formats: 'MP4（H.264）、WebM' },
 };
 
+/** 素材库一共能存多少（所有素材的所有版本，归档的也算；Codex 安全审查）：文件存在数据库里，跟着每份备份走，不让它无限长 */
+export const DESIGN_TOTAL_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+
 /**
  * 用途：系统里登记好的「这个位置用哪份素材」。每个用途限定一种素材；没设（或切成「不用素材」）时照原来的样子。
  * 新加用途在这里加一行，再在用到的地方读它（docs/BOARDS.md 第 4 节）。

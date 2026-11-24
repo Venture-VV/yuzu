@@ -7,6 +7,8 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { solidPng } from '../src/server/modules/legacy/samples';
 import { createStaff } from '../src/server/modules/staff';
+import { setDesignQuotaForTest } from '../src/server/modules/design';
+import { DESIGN_LIMITS } from '../src/shared/design';
 import { api, login, PASSWORD, setup, type TestContext } from './helpers';
 
 let ctx: TestContext;
@@ -99,6 +101,31 @@ describe('素材库', () => {
     expect((await api(ctx.app, designer, 'POST', `/api/design/ops/${done}/abandon`, { slot: 'portal.banner' })).body).toEqual({ found: true, abandoned: false });
     expect((await api(ctx.app, designer, 'GET', `/api/design/ops/${done}`)).body.found).toBe(true);
     expect((await assign(designer, 'portal.banner', null, img.latest.id)).status).toBe(200);
+  });
+
+  it('上传在读正文之前把关（Codex 安全审查）：没写种类、声明超过这一种的上限直接拒绝；素材库总量超了拒绝，不存', async () => {
+    expect((await upload(ctx.app, designer, 'name=x', PNG)).status).toBe(400);
+    const big = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/design/upload?kind=image',
+      headers: { cookie: designer, 'content-type': 'application/octet-stream' },
+      payload: Buffer.alloc(DESIGN_LIMITS.image.maxBytes + 1, 1),
+    });
+    expect(big.statusCode).toBe(413);
+    expect(big.json().error.code).toBe('DESIGN_TOO_LARGE');
+    const [{ used }] = (await ctx.sql<{ used: string }[]>`SELECT coalesce(sum(size_bytes), 0)::text AS used FROM design_asset_versions`) as unknown as [{ used: string }];
+    setDesignQuotaForTest(Number(used) + 10);
+    try {
+      const over = await upload(ctx.app, designer, 'kind=image&name=超额', solidPng(0x90, 0x91, 0x92));
+      expect(over.status).toBe(413);
+      expect(over.body.error.code).toBe('DESIGN_QUOTA');
+      const [{ n }] = (await ctx.sql<{ n: number }[]>`SELECT count(*)::int AS n FROM design_assets WHERE name = '超额'`) as unknown as [{ n: number }];
+      expect(n).toBe(0);
+    } finally {
+      setDesignQuotaForTest(null);
+    }
+    // 占位放掉了：接着能传
+    expect((await upload(ctx.app, designer, 'kind=image&name=没超额', solidPng(0x90, 0x91, 0x92))).status).toBe(201);
   });
 
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
