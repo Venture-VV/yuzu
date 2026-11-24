@@ -27,6 +27,7 @@ import { guardAny, sessionOnly } from '../auth/guard';
 import { writeAudit } from '../lib/audit';
 import type { Deps } from '../lib/context';
 import { AppError, badRequest, conflict, notFound, unprocessable } from '../lib/errors';
+import { currentStoreId } from '../lib/store-context';
 import { setTxTimeouts } from '../lib/tx';
 import { idParam, parse } from '../lib/validate';
 import { assetHeaders, parseStudioAsset } from './studio/assets';
@@ -127,10 +128,13 @@ const toVersion = (v: VersionRow): DesignVersion => ({
   createdByName: v.createdByName,
 });
 
-/** 每个用途现在用哪一版（最新一行） */
+/**
+ * 每个用途现在用哪一版（这家门店的最新一行）。用途按门店分开设（Codex 安全审查：只挂在分店的设计师不能改总店的横幅、大屏、字体），
+ * 与对客导览、UI 工作台一样按当前门店；素材库本身（素材与版本）全公司一份
+ */
 export async function currentSlots(db: Db): Promise<DesignCurrent> {
   const rows = await db<{ slot: string; versionId: number | null }[]>`
-    SELECT DISTINCT ON (slot) slot, version_id FROM design_slot_assignments ORDER BY slot, id DESC`;
+    SELECT DISTINCT ON (slot) slot, version_id FROM design_slot_assignments WHERE store_id = ${currentStoreId()} ORDER BY slot, id DESC`;
   const map = Object.fromEntries(DESIGN_SLOT_KEYS.map((k) => [k, null])) as DesignCurrent;
   for (const r of rows) if (r.slot in map) map[r.slot as DesignSlot] = r.versionId === null ? null : Number(r.versionId);
   return map;
@@ -194,7 +198,7 @@ async function slotStates(db: Db): Promise<DesignSlotState[]> {
     }[]
   >`
     SELECT x.id, x.slot, x.version_id, v.asset_id, a.name AS asset_name, v.version_no, v.mime, x.reason, x.created_at AS at, s.display_name AS by_name
-    FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY id DESC) AS rn FROM design_slot_assignments) x
+    FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY id DESC) AS rn FROM design_slot_assignments WHERE store_id = ${currentStoreId()}) x
     JOIN staff s ON s.id = x.staff_id
     LEFT JOIN design_asset_versions v ON v.id = x.version_id LEFT JOIN design_assets a ON a.id = v.asset_id
     WHERE x.rn <= 10 ORDER BY x.slot, x.id DESC`;
@@ -232,7 +236,7 @@ async function slotStates(db: Db): Promise<DesignSlotState[]> {
 export async function slotFile(db: Db, slot: DesignSlot): Promise<{ versionId: number; mime: string; data: Buffer; sha256: string } | null> {
   const [row] = await db<{ versionId: number | null; mime: string | null; data: Buffer | null; sha256: string | null }[]>`
     SELECT x.version_id, v.mime, v.data, v.sha256 FROM design_slot_assignments x LEFT JOIN design_asset_versions v ON v.id = x.version_id
-    WHERE x.slot = ${slot} ORDER BY x.id DESC LIMIT 1`;
+    WHERE x.store_id = ${currentStoreId()} AND x.slot = ${slot} ORDER BY x.id DESC LIMIT 1`;
   if (!row || row.versionId === null || !row.data) return null;
   return { versionId: Number(row.versionId), mime: row.mime!, data: row.data, sha256: row.sha256! };
 }
@@ -348,14 +352,15 @@ async function setArchived(deps: Deps, id: number, raw: unknown, staffId: number
     if (!a) throw notFound('素材不存在');
     if (!a.same) throw conflict('ASSET_CHANGED', '这份素材刚被改过（归档、恢复、改名或加了新版），刷新后再看');
     if (archived) {
-      const current = await currentSlots(tx);
-      const used = Object.entries(current).filter(([, v]) => v !== null);
+      // 素材全公司一份：哪家门店的用途用着都不能归档
+      const used = await tx<{ slot: string; storeName: string }[]>`
+        SELECT c.slot, st.name AS store_name
+        FROM (SELECT DISTINCT ON (store_id, slot) store_id, slot, version_id FROM design_slot_assignments ORDER BY store_id, slot, id DESC) c
+        JOIN design_asset_versions v ON v.id = c.version_id JOIN stores st ON st.id = c.store_id
+        WHERE v.asset_id = ${id} ORDER BY c.store_id, c.slot`;
       if (used.length) {
-        const [hit] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM design_asset_versions WHERE asset_id = ${id} AND id IN ${tx(used.map(([, v]) => v as number))}`;
-        if (hit!.n > 0) {
-          const slots = used.filter(([, v]) => v !== null).map(([k]) => DESIGN_SLOTS[k as DesignSlot].label);
-          throw conflict('DESIGN_IN_USE', `这份素材正用在用途上（${slots.join('、')}），先在「用途」里换掉再归档`);
-        }
+        const slots = used.map((u) => `${u.storeName} · ${DESIGN_SLOTS[u.slot as DesignSlot]?.label ?? u.slot}`);
+        throw conflict('DESIGN_IN_USE', `这份素材正用在用途上（${slots.join('、')}），先在「用途」里换掉再归档`);
       }
       await tx`UPDATE design_assets SET archived_at = now(), archived_by = ${staffId}, updated_at = now() WHERE id = ${id}`;
     } else {
@@ -384,13 +389,15 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
     await deps.sql.begin(async (tx) => {
       await setTxTimeouts(tx);
       // 同一个用途的切换排队（与原样重提的查找串行）
-      await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${slot}`}))`;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${currentStoreId()}:${slot}`}))`;
       // 这个编号已经确认作废：原请求晚到也不换
       const [fenced] = await tx<{ opKey: string }[]>`SELECT op_key FROM design_assign_fences WHERE op_key = ${input.opKey}`;
+      // 编号全公司唯一：别的门店用过的编号不给它的结果（查回、作废同样只看本店）
       if (fenced) throw conflict('OP_ABANDONED', '这一笔已经确认作废，没有换；要换请重新操作');
-      const [done] = await tx<{ slot: string; versionId: number | null }[]>`SELECT slot, version_id FROM design_slot_assignments WHERE op_key = ${input.opKey}`;
+      const [done] = await tx<{ slot: string; versionId: number | null; storeId: number }[]>`SELECT slot, version_id, store_id FROM design_slot_assignments WHERE op_key = ${input.opKey}`;
       if (done) {
-        if (done.slot !== slot || (done.versionId === null ? null : Number(done.versionId)) !== input.versionId) throw conflict('IDEMPOTENCY_CONFLICT', '这个操作编号已用于另一次切换');
+        if (Number(done.storeId) !== currentStoreId() || done.slot !== slot || (done.versionId === null ? null : Number(done.versionId)) !== input.versionId)
+          throw conflict('IDEMPOTENCY_CONFLICT', '这个操作编号已用于另一次切换');
         replayed = true;
         return;
       }
@@ -406,14 +413,14 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
         if (v.archivedAt) throw unprocessable('DESIGN_ARCHIVED', '素材已归档，先恢复再用');
       }
       await tx`
-        INSERT INTO design_slot_assignments (slot, version_id, op_key, reason, staff_id)
-        VALUES (${slot}, ${input.versionId}, ${input.opKey}, ${input.reason}, ${staffId})`;
+        INSERT INTO design_slot_assignments (store_id, slot, version_id, op_key, reason, staff_id)
+        VALUES (${currentStoreId()}, ${slot}, ${input.versionId}, ${input.opKey}, ${input.reason}, ${staffId})`;
       await writeAudit(tx, {
         staffId,
         action: 'design_slot_assign',
         targetType: 'design_slot',
         targetId: slot,
-        detail: { from: input.fromVersionId, to: input.versionId, reason: input.reason },
+        detail: { storeId: currentStoreId(), from: input.fromVersionId, to: input.versionId, reason: input.reason },
         ip,
       });
     });
@@ -487,8 +494,8 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   const OpKeyParam = z.object({ key: z.uuid('操作编号格式不正确') });
   app.get('/api/design/ops/:key', { preHandler: manage }, async (req) => {
     const { key } = parse(OpKeyParam, req.params);
-    const [done] = await sql<{ slot: string }[]>`SELECT slot FROM design_slot_assignments WHERE op_key = ${key}`;
-    const [fenced] = await sql<{ slot: string }[]>`SELECT slot FROM design_assign_fences WHERE op_key = ${key}`;
+    const [done] = await sql<{ slot: string }[]>`SELECT slot FROM design_slot_assignments WHERE op_key = ${key} AND store_id = ${currentStoreId()}`;
+    const [fenced] = await sql<{ slot: string }[]>`SELECT slot FROM design_assign_fences WHERE op_key = ${key} AND store_id = ${currentStoreId()}`;
     return { found: !!done, abandoned: !!fenced };
   });
   app.post('/api/design/ops/:key/abandon', { preHandler: manage }, async (req) => {
@@ -496,10 +503,11 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
     const { slot } = parse(z.object({ slot: z.enum(DESIGN_SLOT_KEYS as [DesignSlot, ...DesignSlot[]]) }), req.body);
     return sql.begin(async (tx) => {
       await setTxTimeouts(tx);
-      await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${slot}`}))`;
-      const [done] = await tx<{ slot: string }[]>`SELECT slot FROM design_slot_assignments WHERE op_key = ${key}`;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${currentStoreId()}:${slot}`}))`;
+      const [done] = await tx<{ storeId: number }[]>`SELECT store_id FROM design_slot_assignments WHERE op_key = ${key}`;
+      if (done && Number(done.storeId) !== currentStoreId()) throw conflict('IDEMPOTENCY_CONFLICT', '这个操作编号已用于另一家门店的切换');
       if (done) return { found: true, abandoned: false };
-      await tx`INSERT INTO design_assign_fences (op_key, slot, staff_id) VALUES (${key}, ${slot}, ${req.actor.id}) ON CONFLICT (op_key) DO NOTHING`;
+      await tx`INSERT INTO design_assign_fences (op_key, store_id, slot, staff_id) VALUES (${key}, ${currentStoreId()}, ${slot}, ${req.actor.id}) ON CONFLICT (op_key) DO NOTHING`;
       return { found: false, abandoned: true };
     });
   });

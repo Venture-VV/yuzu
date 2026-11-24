@@ -9,6 +9,7 @@ import { readSnapshot } from '../../db';
 import { ctxOf, type Deps } from '../../lib/context';
 import { csvReply } from '../../lib/csv';
 import { notFound } from '../../lib/errors';
+import { currentStoreId } from '../../lib/store-context';
 import { idParam, parse } from '../../lib/validate';
 import {
   createEmenuCategory,
@@ -74,7 +75,7 @@ export function registerEmenuRoutes(app: FastifyInstance, deps: Deps) {
   // 后台：品牌字体生效了没有（店主 2026-11-22：放没放对一眼看得到）
   app.get('/api/admin/emenu/brand-font', { preHandler: guardAny('emenu.manage', 'studio.edit') }, async (): Promise<BrandFontStatus> => {
     const [slot] = await deps.sql<{ name: string; versionNo: number }[]>`
-      SELECT a.name, v.version_no FROM (SELECT version_id FROM design_slot_assignments WHERE slot = 'emenu.font.en' ORDER BY id DESC LIMIT 1) x
+      SELECT a.name, v.version_no FROM (SELECT version_id FROM design_slot_assignments WHERE store_id = ${currentStoreId()} AND slot = 'emenu.font.en' ORDER BY id DESC LIMIT 1) x
       JOIN design_asset_versions v ON v.id = x.version_id JOIN design_assets a ON a.id = v.asset_id`;
     if (slot) return { state: 'active', file: null, source: 'library', libraryName: `${slot.name}（第 ${slot.versionNo} 版）`, files: [] };
     return brandFontStatus(deps.config.brandFontPath);

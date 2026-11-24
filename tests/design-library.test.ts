@@ -175,3 +175,34 @@ describe('素材库', () => {
     expect((await api(ctx.app, ctx.owner, 'GET', '/api/admin/emenu/brand-font')).body.source).not.toBe('library');
   });
 });
+
+describe('用途按门店分开设（Codex 安全审查）', () => {
+  it('只挂在分店的设计师换横幅：总店的不变；查回、作废只看本店；哪家店用着的素材都不能归档', async () => {
+    const entity = await api(ctx.app, ctx.owner, 'POST', '/api/admin/entities', { name: '素材分店主体' });
+    const storeId = (await api(ctx.app, ctx.owner, 'POST', '/api/admin/stores', { code: 'DS', name: '素材分店', entityId: entity.body.id })).body.id as number;
+    const created = await api(ctx.app, ctx.owner, 'POST', '/api/staff', { username: 'dsart', displayName: '分店设计师', role: 'designer' });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const temp = created.body.temporaryPassword as string;
+    const first = await login(ctx.app, 'dsart', temp);
+    expect((await api(ctx.app, first, 'POST', '/api/auth/change-password', { currentPassword: temp, newPassword: 'dsart-2026x' })).status).toBe(200);
+    expect((await api(ctx.app, ctx.owner, 'PUT', `/api/staff/${created.body.staff?.id ?? created.body.id}/stores`, { storeIds: [storeId] })).status).toBe(200);
+    const branch = await login(ctx.app, 'dsart', 'dsart-2026x');
+
+    const hqBefore = ((await api(ctx.app, clerk, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner'] ?? null;
+    const img = (await upload(ctx.app, branch, 'kind=image&name=分店横幅', solidPng(0xa1, 0xb2, 0xc3))).body as { id: number; latest: { id: number }; updatedAt: string };
+    const op = randomUUID();
+    expect((await assign(branch, 'portal.banner', img.latest.id, null, op)).status).toBe(200);
+    expect(((await api(ctx.app, branch, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner']).toBe(img.latest.id);
+    // 总店不变
+    expect(((await api(ctx.app, clerk, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner'] ?? null).toBe(hqBefore);
+    // 分店的操作编号：总店查不到、作废不了
+    expect((await api(ctx.app, designer, 'GET', `/api/design/ops/${op}`)).body).toEqual({ found: false, abandoned: false });
+    expect((await api(ctx.app, designer, 'POST', `/api/design/ops/${op}/abandon`, { slot: 'portal.banner' })).body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    // 分店用着：总店的设计师也归档不了
+    const detail = (await api(ctx.app, designer, 'GET', `/api/design/assets/${img.id}`)).body as { updatedAt: string };
+    const refused = await api(ctx.app, designer, 'POST', `/api/design/assets/${img.id}/archive`, { archived: true, expectedUpdatedAt: detail.updatedAt });
+    expect(refused.body.error.code).toBe('DESIGN_IN_USE');
+    expect(refused.body.error.message).toContain('素材分店');
+    expect((await assign(branch, 'portal.banner', null, img.latest.id)).status).toBe(200);
+  });
+});
