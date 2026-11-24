@@ -396,6 +396,7 @@ export const ALL_MIGRATIONS: readonly string[] = [
   '262_rename_yuzu.sql',
   '265_design_assets.sql',
   '266_design_slot_store.sql',
+  '267_design_blob_storage.sql',
   '270_mall_integration.sql',
   '271_mall_skus.sql',
 ];

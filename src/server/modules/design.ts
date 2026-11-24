@@ -6,6 +6,7 @@
 // 加锁：上传只写新行（同一份素材加版本时锁素材一行）；切换先取这个用途的咨询锁再写（docs/LOCKING.md「Design 素材库」）。
 
 import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -252,6 +253,21 @@ export async function slotFile(db: Db, slot: DesignSlot): Promise<{ versionId: n
 /** 页面记下的发起门店与这次请求的当前门店对不上：拒绝（切回那家店再处理） */
 function assertSameStore(storeId: number | undefined) {
   if (storeId !== undefined && storeId !== currentStoreId()) throw conflict('STORE_MISMATCH', '这一笔是在另一家门店发起的：切回那家店再处理');
+}
+
+/** 下载占位：请求 id → 员工；文件按 DOWNLOAD_CHUNK 一段读，内存只占这一段 */
+const DOWNLOAD_SLOTS = 24;
+const DOWNLOAD_PER_STAFF = 4;
+const DOWNLOAD_CHUNK = 1024 * 1024;
+const downloading = new Map<string, number>();
+
+/** 按段读一份素材文件（版本只追加、内容不变，分几次读不会读到两样的） */
+async function* fileChunks(db: Db, id: number, size: number): AsyncGenerator<Buffer> {
+  for (let off = 0; off < size; off += DOWNLOAD_CHUNK) {
+    const [row] = await db<{ part: Buffer }[]>`SELECT substring(data FROM ${off + 1} FOR ${DOWNLOAD_CHUNK}) AS part FROM design_asset_versions WHERE id = ${id}`;
+    if (!row) return;
+    yield row.part;
+  }
 }
 
 /** 上传占位：请求 id → 员工；全店同时最多 UPLOAD_SLOTS 个 */
@@ -550,11 +566,23 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
 
   // 各处读「现在用哪一版」与文件：登录了就能看（门户横幅、大屏视频、平板字体都要）；文件按版本号长期缓存（版本只追加、内容不变）
   app.get('/api/design/current', { preHandler: sessionOnly }, async () => currentSlots(sql));
-  app.get('/api/design/files/:id', { preHandler: sessionOnly }, async (req, reply) => {
+  // 下载（Codex 安全审查）：先核对登录与占位（全店同时 DOWNLOAD_SLOTS 个、同一个人 DOWNLOAD_PER_STAFF 个，超出 429 不读文件），
+  // 文件按 1MB 一段从数据库读出来边读边送，不整份读进内存——一个人开一堆慢连接也只占几 MB
+  const takeDownload = async (req: FastifyRequest, reply: FastifyReply) => {
+    await sessionOnly.call(app, req, reply);
+    const mine = [...downloading.values()].filter((x) => x === req.actor.id).length;
+    if (mine >= DOWNLOAD_PER_STAFF || downloading.size >= DOWNLOAD_SLOTS) throw new AppError(429, 'DESIGN_DOWNLOAD_BUSY', '正在取的素材文件太多，稍后再试');
+    downloading.set(req.id, req.actor.id);
+  };
+  const releaseDownload = async (req: FastifyRequest) => {
+    downloading.delete(req.id);
+  };
+  app.get('/api/design/files/:id', { onRequest: takeDownload, onResponse: releaseDownload, onRequestAbort: releaseDownload }, async (req, reply) => {
     const id = parse(idParam, req.params).id;
-    const [v] = await sql<{ mime: string; data: Buffer }[]>`SELECT mime, data FROM design_asset_versions WHERE id = ${id}`;
+    const [v] = await sql<{ mime: string; size: number }[]>`SELECT mime, size_bytes AS size FROM design_asset_versions WHERE id = ${id}`;
     if (!v) throw notFound('文件不存在');
     for (const [k, val] of Object.entries(assetHeaders(v.mime))) reply.header(k, val);
-    return reply.send(v.data);
+    reply.header('content-length', String(v.size));
+    return reply.send(Readable.from(fileChunks(sql, id, Number(v.size))));
   });
 }

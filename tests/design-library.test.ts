@@ -154,6 +154,15 @@ describe('素材库', () => {
     expect((await api(ctx.app, designer, 'GET', `/api/design/assets?kind=image&q=${encodeURIComponent('%')}`)).body).toEqual([]);
   });
 
+  it('下载按段读出来送：超过一段（1MB）的文件逐字节一样，带 content-length（Codex 安全审查）', async () => {
+    const big = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(2_600_000, 7), Buffer.from('end', 'latin1')]);
+    const v = (await upload(ctx.app, designer, 'kind=video&name=分段', big)).body as { latest: { id: number } };
+    const res = await ctx.app.inject({ method: 'GET', url: `/api/design/files/${v.latest.id}`, headers: { cookie: clerk } });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-length']).toBe(String(big.length));
+    expect(Buffer.compare(res.rawPayload, big)).toBe(0);
+  });
+
   it('同一个新文件同时传两次：只建一份素材（按内容摘要排队）', async () => {
     const png = solidPng(0x44, 0x55, 0x66);
     // 两位设计师各传一次（同一个人同时只能传一个，Codex 审查）
