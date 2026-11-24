@@ -9,6 +9,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import { Archive, ArchiveRestore, ArrowLeftRight, Film, Image as ImageIcon, RotateCcw, Type, Upload } from 'lucide-react';
 import { DESIGN_KIND_LABELS, DESIGN_LIMITS, designFileUrl, type DesignAsset, type DesignAssetDetail, type DesignAssetKind, type DesignSlot, type DesignSlotState } from '@shared/design';
 import { api, ApiError, errorMessage } from '../../lib/api';
+import { useSessionQuery } from '../../lib/queries';
 import { cn, formatDateTime, uuid } from '../../lib/utils';
 import { Dialog } from '../../components/Overlay';
 import { useToast } from '../../components/Toast';
@@ -94,7 +95,9 @@ function FontSample({ versionId, className }: { versionId: number; mime?: string
 const PENDING_KEY = 'yuzu.design.pendingAssign';
 interface PendingAssign {
   slot: DesignSlot;
-  body: { versionId: number | null; fromVersionId: number | null; opKey: string; reason: string };
+  /** 发起时的门店（Codex 审查）：用途按门店分开设，换了门店不能在别的店重提、作废这一笔 */
+  storeName: string;
+  body: { versionId: number | null; fromVersionId: number | null; opKey: string; reason: string; storeId: number };
 }
 const readPending = (): PendingAssign | null => {
   try {
@@ -119,6 +122,8 @@ const writePending = (p: PendingAssign | null): boolean => {
 function useAssign() {
   const qc = useQueryClient();
   const toast = useToast();
+  const session = useSessionQuery().data;
+  const store = session?.store ?? null;
   const [pending, setPending] = useState<PendingAssign | null>(readPending);
   const [busy, setBusy] = useState(false);
   /** retry：从「结果待确认」里原样重提（第一次提交被明确拒绝才清本机记录；重提被拒不能断定原来那次不会生效，留着，查回或确认作废） */
@@ -152,7 +157,15 @@ function useAssign() {
       void qc.invalidateQueries({ queryKey: ['design'] });
     }
   };
-  const assign = (slot: DesignSlot, from: number | null, to: number | null, reason = '') => send({ slot, body: { versionId: to, fromVersionId: from, opKey: uuid(), reason } });
+  const assign = (slot: DesignSlot, from: number | null, to: number | null, reason = '') => {
+    if (!store) {
+      toast({ tone: 'error', title: '还没取到当前门店，稍后再试' });
+      return;
+    }
+    return send({ slot, storeName: store.name, body: { versionId: to, fromVersionId: from, opKey: uuid(), reason, storeId: store.id } });
+  };
+  /** 这一笔是不是在别的门店发起的：是的话查回、重提、作废都不在这里做，切回那家店再处理（原记录留着） */
+  const elsewhere = !!pending && !!store && pending.body.storeId !== store.id;
   const clear = () => {
     writePending(null);
     setPending(null);
@@ -160,7 +173,7 @@ function useAssign() {
   };
   /** 查回（只读）：换上了的清掉记录；查不到不等于没生效，只能原样重提或确认作废 */
   const lookup = async () => {
-    if (!pending) return;
+    if (!pending || elsewhere) return;
     setBusy(true);
     try {
       const r = await api.get<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}`);
@@ -179,10 +192,10 @@ function useAssign() {
   };
   /** 确认作废：服务端在用途锁里登记，之后原请求晚到也不换；已经换了的给结果 */
   const abandon = async () => {
-    if (!pending) return;
+    if (!pending || elsewhere) return;
     setBusy(true);
     try {
-      const r = await api.post<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}/abandon`, { slot: pending.slot });
+      const r = await api.post<{ found: boolean; abandoned: boolean }>(`/api/design/ops/${pending.body.opKey}/abandon`, { slot: pending.slot, storeId: pending.body.storeId });
       clear();
       toast({ tone: r.found ? 'success' : 'info', title: r.found ? '这一笔其实已经换好了' : '已确认作废：原来那一笔不会再换，可以重新操作' });
     } catch (e) {
@@ -191,18 +204,23 @@ function useAssign() {
       setBusy(false);
     }
   };
-  return { assign, pending, resend: () => pending && send(pending, true), lookup, abandon, busy };
+  return { assign, pending, elsewhere, resend: () => pending && !elsewhere && send(pending, true), lookup, abandon, busy };
 }
 
 function SlotsPane() {
   const q = useQuery({ queryKey: keys.slots, queryFn: () => api.get<DesignSlotState[]>('/api/design/slots') });
-  const { assign, pending, resend, lookup, abandon, busy } = useAssign();
+  const { assign, pending, elsewhere, resend, lookup, abandon, busy } = useAssign();
   const [picking, setPicking] = useState<DesignSlotState | null>(null);
   if (q.isPending) return <Skeleton className="h-64" />;
   if (q.error) return <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
   return (
     <div className="space-y-4" data-testid="design-slots">
-      {pending && (
+      {pending && elsewhere && (
+        <Notice tone="warning" title={`「${pending.storeName}」有一次切换没收到结果`} data-testid="design-assign-elsewhere">
+          这一笔是在「{pending.storeName}」发起的：切回那家店，再查回、原样重提或确认作废；在这家店不能处理，也先不能换别的。
+        </Notice>
+      )}
+      {pending && !elsewhere && (
         <Notice
           tone="warning"
           title="上一次切换没收到结果"

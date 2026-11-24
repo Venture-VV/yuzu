@@ -218,6 +218,14 @@ describe('用途按门店分开设（Codex 安全审查）', () => {
     const refused = await api(ctx.app, designer, 'POST', `/api/design/assets/${img.id}/archive`, { archived: true, expectedUpdatedAt: detail.updatedAt });
     expect(refused.body.error.code).toBe('DESIGN_IN_USE');
     expect(refused.body.error.message).toContain('素材分店');
-    expect((await assign(branch, 'portal.banner', null, img.latest.id)).status).toBe(200);
+    // 页面记下的发起门店对不上（在总店发起、换到分店后原样重提 / 作废）：拒绝，不会换到分店上
+    const lost = randomUUID();
+    const wrong = await api(ctx.app, branch, 'POST', '/api/design/slots/portal.banner/assign', { versionId: null, fromVersionId: img.latest.id, opKey: lost, reason: '', storeId: 1 });
+    expect(wrong.body.error.code).toBe('STORE_MISMATCH');
+    expect(((await api(ctx.app, branch, 'GET', '/api/design/current')).body as Record<string, number | null>)['portal.banner']).toBe(img.latest.id);
+    expect((await api(ctx.app, branch, 'POST', `/api/design/ops/${lost}/abandon`, { slot: 'portal.banner', storeId: 1 })).body.error.code).toBe('STORE_MISMATCH');
+    expect((await api(ctx.app, branch, 'POST', '/api/design/slots/portal.banner/assign', { versionId: null, fromVersionId: img.latest.id, opKey: randomUUID(), reason: '', storeId })).status).toBe(
+      200,
+    );
   });
 });

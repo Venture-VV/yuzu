@@ -249,6 +249,11 @@ export async function slotFile(db: Db, slot: DesignSlot): Promise<{ versionId: n
 
 // ───────────────────────── 写 ─────────────────────────
 
+/** 页面记下的发起门店与这次请求的当前门店对不上：拒绝（切回那家店再处理） */
+function assertSameStore(storeId: number | undefined) {
+  if (storeId !== undefined && storeId !== currentStoreId()) throw conflict('STORE_MISMATCH', '这一笔是在另一家门店发起的：切回那家店再处理');
+}
+
 /** 上传占位：请求 id → 员工；全店同时最多 UPLOAD_SLOTS 个 */
 const UPLOAD_SLOTS = 2;
 const uploading = new Map<string, number>();
@@ -385,6 +390,8 @@ const AssignInput = z.object({
   /** 页面看到的现在用的那一版（空 = 没设）：别人先换过的拒绝 */
   fromVersionId: z.number().int().positive().nullable(),
   opKey: z.uuid('缺少操作编号'),
+  /** 页面发起时的门店（Codex 审查）：与这次请求的当前门店对不上就拒绝，换了门店的原样重提不会换到别的店上 */
+  storeId: z.number().int().positive().optional(),
   reason: z.string().trim().max(200).default(''),
 });
 
@@ -392,6 +399,7 @@ async function assign(deps: Deps, slotRaw: string, raw: unknown, staffId: number
   if (!(DESIGN_SLOT_KEYS as string[]).includes(slotRaw)) throw notFound('没有这个用途');
   const slot = slotRaw as DesignSlot;
   const input = parse(AssignInput, raw);
+  assertSameStore(input.storeId);
   let replayed = false;
   try {
     await deps.sql.begin(async (tx) => {
@@ -527,7 +535,8 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   });
   app.post('/api/design/ops/:key/abandon', { preHandler: manage }, async (req) => {
     const { key } = parse(OpKeyParam, req.params);
-    const { slot } = parse(z.object({ slot: z.enum(DESIGN_SLOT_KEYS as [DesignSlot, ...DesignSlot[]]) }), req.body);
+    const { slot, storeId } = parse(z.object({ slot: z.enum(DESIGN_SLOT_KEYS as [DesignSlot, ...DesignSlot[]]), storeId: z.number().int().positive().optional() }), req.body);
+    assertSameStore(storeId);
     return sql.begin(async (tx) => {
       await setTxTimeouts(tx);
       await tx`SELECT pg_advisory_xact_lock(hashtext(${`design_slot:${currentStoreId()}:${slot}`}))`;
