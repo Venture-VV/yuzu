@@ -10,6 +10,7 @@ import { Archive, ArchiveRestore, ArrowLeftRight, Film, Image as ImageIcon, Rota
 import { DESIGN_KIND_LABELS, DESIGN_LIMITS, designFileUrl, type DesignAsset, type DesignAssetDetail, type DesignAssetKind, type DesignSlot, type DesignSlotState } from '@shared/design';
 import { api, ApiError, errorMessage } from '../../lib/api';
 import { useSessionQuery } from '../../lib/queries';
+import { useCan } from '../../lib/session';
 import { cn, formatDateTime, uuid } from '../../lib/utils';
 import { Dialog } from '../../components/Overlay';
 import { useToast } from '../../components/Toast';
@@ -211,6 +212,9 @@ function SlotsPane() {
   const q = useQuery({ queryKey: keys.slots, queryFn: () => api.get<DesignSlotState[]>('/api/design/slots') });
   const { assign, pending, elsewhere, resend, lookup, abandon, busy } = useAssign();
   const [picking, setPicking] = useState<DesignSlotState | null>(null);
+  const can = useCan();
+  // 换用途马上改到门店看得到的地方：要发布权限（与 UI 工作台的发布一样），只有编辑权限的只能看
+  const canSwitch = can('studio.publish') || can('settings.manage');
   if (q.isPending) return <Skeleton className="h-64" />;
   if (q.error) return <LoadFailed title="没有取回来" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
   return (
@@ -266,14 +270,19 @@ function SlotsPane() {
                     </span>
                   )}
                 </p>
-                {s.newerVersionId && (
+                {canSwitch && s.newerVersionId && (
                   <Notice tone="info" title="这份素材有新版本">
                     <Button size="sm" loading={busy} onClick={() => void assign(s.slot, s.current!.versionId, s.newerVersionId, '换成新版')}>
                       换成新版
                     </Button>
                   </Notice>
                 )}
-                <div className="flex flex-wrap gap-2 pt-1">
+                {!canSwitch && (
+                  <p className="text-[12.5px] text-ink-3" data-testid={`design-slot-readonly-${s.slot}`}>
+                    换用途要有「UI 工作台：发布」权限，请找店主
+                  </p>
+                )}
+                <div className={cn('flex flex-wrap gap-2 pt-1', !canSwitch && 'hidden')}>
                   <Button size="sm" icon={<ArrowLeftRight className="size-4" />} onClick={() => setPicking(s)} data-testid={`design-slot-change-${s.slot}`}>
                     换
                   </Button>

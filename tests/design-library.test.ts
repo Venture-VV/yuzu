@@ -317,3 +317,21 @@ describe('用途按门店分开设（Codex 安全审查）', () => {
     );
   });
 });
+
+describe('换用途要发布权限（Codex 安全审查）', () => {
+  it('只有 studio.edit、没有 studio.publish 的：能传素材、看用途，不能换、不能确认作废', async () => {
+    await ctx.sql`
+      INSERT INTO settings (key, value) VALUES ('role_permissions', ${ctx.sql.json({ designer: { add: [], remove: ['studio.publish'] } })})
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    try {
+      const img = (await upload(ctx.app, designer, 'kind=image&name=只能编辑', solidPng(0xa1, 0xa2, 0xa3))).body as { latest: { id: number } };
+      expect(img.latest.id).toBeGreaterThan(0);
+      expect((await api(ctx.app, designer, 'GET', '/api/design/slots')).status).toBe(200);
+      const cur = ((await api(ctx.app, designer, 'GET', '/api/design/slots')).body as { slot: string; current: { versionId: number } | null }[]).find((s) => s.slot === 'portal.banner')!;
+      expect((await assign(designer, 'portal.banner', img.latest.id, cur.current?.versionId ?? null)).status).toBe(403);
+      expect((await api(ctx.app, designer, 'POST', `/api/design/ops/${randomUUID()}/abandon`, { slot: 'portal.banner' })).status).toBe(403);
+    } finally {
+      await ctx.sql`DELETE FROM settings WHERE key = 'role_permissions'`;
+    }
+  });
+});

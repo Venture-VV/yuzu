@@ -555,6 +555,8 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   const { sql } = deps;
   // 素材库与用途：设计师（工作台）、能改规则的店主店总
   const manage = guardAny('studio.edit', 'settings.manage');
+  // 换「用途」马上改到门店看得到的地方（门户横幅、大屏视频、平板字体），与 UI 工作台的发布、回滚一样要发布权限（Codex 安全审查）；传素材、改资料用编辑权限
+  const publish = guardAny('studio.publish', 'settings.manage');
 
   app.get('/api/design/assets', { preHandler: manage }, async (req) => {
     const q = parse(ListQuery, req.query ?? {});
@@ -613,7 +615,7 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
   });
 
   app.get('/api/design/slots', { preHandler: manage }, async () => slotStates(sql));
-  app.post('/api/design/slots/:slot/assign', { preHandler: manage }, async (req) => {
+  app.post('/api/design/slots/:slot/assign', { preHandler: publish }, async (req) => {
     const { slot } = parse(z.object({ slot: z.string().max(60) }), req.params);
     return assign(deps, slot, req.body, req.actor.id, req.ip);
   });
@@ -626,7 +628,7 @@ export function registerDesignRoutes(app: FastifyInstance, deps: Deps) {
     const [fenced] = await sql<{ slot: string }[]>`SELECT slot FROM design_assign_fences WHERE op_key = ${key} AND store_id = ${currentStoreId()}`;
     return { found: !!done, abandoned: !!fenced };
   });
-  app.post('/api/design/ops/:key/abandon', { preHandler: manage }, async (req) => {
+  app.post('/api/design/ops/:key/abandon', { preHandler: publish }, async (req) => {
     const { key } = parse(OpKeyParam, req.params);
     const { slot, storeId } = parse(z.object({ slot: z.enum(DESIGN_SLOT_KEYS as [DesignSlot, ...DesignSlot[]]), storeId: z.number().int().positive().optional() }), req.body);
     assertSameStore(storeId);
