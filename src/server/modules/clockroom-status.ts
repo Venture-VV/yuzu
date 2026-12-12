@@ -59,7 +59,7 @@ async function duties(db: Db, today: string, timezone: string, at: Date) {
            c.work_date + make_interval(mins => s.end_minute, days => (s.end_minute <= s.start_minute)::int) <= local_now AS ended
     FROM technician_schedule c JOIN technician_shifts s ON s.id = c.shift_id
     CROSS JOIN (SELECT timezone(${timezone}::text, ${at}::timestamptz) AS local_now) clock
-    WHERE s.store_id = ${currentStoreId()} AND s.active AND c.work_date BETWEEN ${today}::date - 1 AND ${today}::date + 1
+    WHERE s.store_id = ${currentStoreId()} AND c.work_date BETWEEN ${today}::date - 1 AND ${today}::date + 1
     ORDER BY c.work_date`;
   const byTech = new Map<number, Duty[]>();
   for (const d of rows) byTech.set(d.technicianId, [...(byTech.get(d.technicianId) ?? []), d]);

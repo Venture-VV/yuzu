@@ -301,6 +301,7 @@ export async function registerRoom(deps: Deps, spaceId: number, raw: unknown, ct
 export const RoomExtendInput = z.object({
   clientKey,
   sessionId: z.number('请选择续哪一张钟').int().positive(),
+  expectedSession: z.object({ clocks: z.number().int().positive(), minutes: z.number().int().positive() }).optional(),
   /** 加钟＝再选一个项目（店主 2026-11-23，PC27）：项目的时长、价格照价目表，同一位技师接着做；不带就是按原项目加一钟 */
   itemId: z.number('请选择项目').int().positive('请选择项目').optional(),
   /** 档次（价格档）：另选的项目是双价的、或档次可选时带上；价格跟技师等级时不带 */
@@ -334,7 +335,7 @@ export async function extendRoom(deps: Deps, spaceId: number, raw: unknown, ctx:
     }
     const line = input.itemId === undefined ? ext.line : { ...ext.line, itemId: input.itemId, quantity: 1, tier: input.tier };
     const posted = await postChargesTx(tx, deps, ext.visitId, parse(PostInput, { clientKey: key, lines: [line], expectedTotal: input.expectedTotal }), { key, requestHash, backfill: null }, ctx, {
-      session: { extendId: input.sessionId, extendAnyItem: input.itemId !== undefined },
+      session: { extendId: input.sessionId, extendAnyItem: input.itemId !== undefined, expectedSession: { spaceId, ...input.expectedSession } },
     });
     if (input.overnight !== undefined && guest.registration) await tx`UPDATE room_registrations SET overnight = ${input.overnight} WHERE id = ${guest.registration.id}`;
     await bumpRoomVersion(tx, [spaceId], ctx.actor.id, at);

@@ -91,6 +91,7 @@ export function ExtendRoomDialog({ room, session: s, onClose, onDone }: { room: 
       body: {
         clientKey: key,
         sessionId: s.id,
+        expectedSession: { clocks: s.clocks, minutes: s.minutes },
         itemId: item.id,
         ...(byGrade ? {} : { tier: chosenTier }),
         quantity: 1,

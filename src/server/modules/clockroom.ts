@@ -78,6 +78,8 @@ export interface SessionPostOptions {
   extendId?: number;
   /** 加钟时另选一个项目（房态中心加钟＝再选一个项目，店主 2026-11-23，PC27）：项目可以与钟单的不同，计划时长按新项目的时长累加 */
   extendAnyItem?: boolean;
+  /** 包房倒计时期间可能换房或已由别的终端加钟，锁住钟单后再次核对。 */
+  expectedSession?: { spaceId: number; clocks?: number; minutes?: number };
   /**
    * 钟房派钟：立即上钟；轮钟不派给第一位时的原因；服务的房间（v0.7.16，可不选）；
    * 预约到店派钟（8.0.8，A04）记预约编号；assign 为给前台已点、交给钟房派钟的明细补派（8.0.8，A01：不另挂一笔）；
@@ -190,9 +192,13 @@ export async function attachSessions(
   const ids: number[] = [];
 
   if (options.extendId !== undefined) {
-    const [s] = await tx<{ id: number; sessionNo: string; technicianId: number; visitId: number; itemId: number; status: string }[]>`
-      SELECT id, session_no, technician_id, visit_id, item_id, status FROM technician_sessions WHERE id = ${options.extendId} FOR UPDATE`;
+    const [s] = await tx<{ id: number; sessionNo: string; technicianId: number; visitId: number; itemId: number; status: string; spaceId: number | null; clocks: number; minutes: number }[]>`
+      SELECT id, session_no, technician_id, visit_id, item_id, status, space_id, clocks, minutes FROM technician_sessions WHERE id = ${options.extendId} FOR UPDATE`;
     if (!s) throw notFound('钟单不存在');
+    const expected = options.expectedSession;
+    if (expected && (s.spaceId !== expected.spaceId || (expected.clocks !== undefined && s.clocks !== expected.clocks) || (expected.minutes !== undefined && s.minutes !== expected.minutes))) {
+      throw conflict('SESSION_CHANGED', '房间或钟单已变更，请核对后再加钟');
+    }
     for (const l of args.lines) {
       if (s.status !== 'serving') throw conflict('SESSION_NOT_SERVING', `钟单 ${s.sessionNo} 不在上钟中，不能加钟`);
       if (s.visitId !== args.visitId || s.technicianId !== l.technicianId || (!options.extendAnyItem && s.itemId !== l.itemId)) {

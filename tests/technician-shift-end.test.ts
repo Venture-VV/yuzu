@@ -94,6 +94,8 @@ it('到点无钟立即下牌，重复扫描只写一条日志，手动下牌与�
   await state(manual, 'sign_out');
   await state(leave, 'leave');
   for (const id of [idle, manual, leave]) await schedule(id, date, 540, 1080);
+  // 停用班次模板只影响今后的排班，已经排好的仍按原结束时间执行。
+  await ctx.sql`UPDATE technician_shifts SET active = false WHERE id IN (SELECT shift_id FROM technician_schedule WHERE technician_id = ${idle})`;
   const at = businessDayStart(date, ctx.config.timezone, 18);
   await sweepTechnicianShifts(ctx, new Date(at.getTime() - 1));
   expect(await read(idle)).toMatchObject({ state: 'on' });

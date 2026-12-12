@@ -375,7 +375,7 @@ describe('续钟、换房', () => {
     const card = await room('S301');
     const s = card.guests[0]!.sessions[0]!;
     const key = randomUUID();
-    const body = { clientKey: key, sessionId: s.id, quantity: 1, expectedTotal: 19800 };
+    const body = { clientKey: key, sessionId: s.id, quantity: 1, expectedTotal: 19800, expectedSession: { clocks: s.clocks, minutes: s.minutes } };
     expect((await api(ctx.app, ctx.clerk, 'POST', on('S301', 'extend'), { ...body, expectedTotal: 1 })).body.error.code).toBe('PRICE_CHANGED');
     expect((await api(ctx.app, ctx.clerk, 'POST', on('S302', 'extend'), body)).body.error.code).toBe('SESSION_NOT_IN_ROOM');
     const r = await api(ctx.app, ctx.clerk, 'POST', on('S301', 'extend'), body);
@@ -383,7 +383,8 @@ describe('续钟、换房', () => {
     const after = (r.body as RoomCenterBoard).rooms.find((x) => x.code === 'S301')!;
     expect(after.guests[0]!.sessions[0]).toMatchObject({ id: s.id, clocks: 2, minutes: 180, amount: 39600, startedAt: s.startedAt });
     expect(after.amount).toBe(39600);
-    // 包房倒计时尚未结束时，其他终端加钟。过期的下钟请求不能结束新追加的服务。
+    // 包房倒计时期间其他终端已加钟。新编号的过期请求不能再次挂账或下钟，原编号重试仍认原单。
+    expect((await api(ctx.app, ctx.clerk, 'POST', on('S301', 'extend'), { ...body, clientKey: randomUUID() })).body.error.code).toBe('SESSION_CHANGED');
     expect((await api(ctx.app, ctx.clerk, 'POST', '/api/clockroom/sessions/' + s.id + '/finish', { spaceId: card.spaceId, clocks: s.clocks, minutes: s.minutes })).body.error.code).toBe(
       'SESSION_CHANGED',
     );
