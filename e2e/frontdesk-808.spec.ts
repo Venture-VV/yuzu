@@ -432,6 +432,8 @@ test.describe('8.0.8 前台整改', () => {
       await expect(dialog.getByTestId('tech-state-confirm')).toBeDisabled();
       // 结果没确认之前，这位技师不能另做别的（关掉对话框再点停牌，回到同一笔待确认）
       await dialog.getByRole('button', { name: '先关掉' }).click();
+      // 实时看板更新后即使技师已从未上牌列表移走，也要能从原筛选页查回这一笔。
+      await expect(page.getByRole('group', { name: '技师状态待确认' })).toContainText('停牌结果待确认');
       await page.getByTestId(`clock-tech-suspend-${TECH.techNo}`).click();
       await expect(page.getByRole('dialog').getByTestId('pending-op')).toBeVisible();
       await page.unroute('**/api/frontdesk/ops/*');

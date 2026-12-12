@@ -117,7 +117,17 @@ export function ClockroomPage() {
   const [transferring, setTransferring] = useState<BoardSession | null>(null);
   // 休假、停牌、复牌走「结果待确认」（合并前 Codex 审查 e2cb70d）：在对话框里做，结果不明时留在对话框里处理
   const [techState, setTechState] = useState<{ t: BoardTechnician; action: TechStateAction } | null>(null);
-  const techPending = useFrontdeskPending().filter((p) => p.type === 'technician_state');
+  const operations = useFrontdeskPending();
+  // 先收到实时通知、后丢失写入回复时，技师可能已经换了状态分组。原操作必须一直能查回。
+  const pendingStates = useMemo(() => {
+    const states = new Map<number, { t: BoardTechnician; action: TechStateAction }>();
+    for (const op of operations) {
+      if (op.type !== 'technician_state') continue;
+      const t = board.data?.technicians.find((tech) => op.technicianIds?.includes(tech.id));
+      if (t) states.set(t.id, { t, action: (op.body as { action?: TechStateAction }).action ?? 'suspend' });
+    }
+    return states;
+  }, [operations, board.data]);
   const [prefill, setPrefill] = useState<DispatchPrefill | null>(null);
 
   // 预约到店（8.0.8，A04）：从预约页过来带 ?booking=，打开派钟并带好手牌、项目、技师；前台已点了这个项目的直接给那一条派（不另收费）
@@ -170,11 +180,10 @@ export function ClockroomPage() {
       },
       { replace: true },
     );
-    const t = board.data.technicians.find((x) => x.id === resumeTech);
-    const p = techPending.find((x) => x.technicianIds?.includes(resumeTech));
-    if (t && p) setTechState({ t, action: ((p.body as { action?: TechStateAction }).action ?? 'suspend') as TechStateAction });
+    const pending = pendingStates.get(resumeTech);
+    if (pending) setTechState(pending);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resumeTech, board.data]);
+  }, [resumeTech, board.data, pendingStates]);
 
   const run = async (key: string, fn: () => Promise<ClockroomBoard>, ok?: string) => {
     setBusy(key);
@@ -190,10 +199,10 @@ export function ClockroomPage() {
   };
   /** 这位技师有一笔停牌 / 复牌 / 休假结果待确认：先在对话框里处理完，才能做别的 */
   const blockedByPending = (t: BoardTechnician) => {
-    const p = techPending.find((x) => x.technicianIds?.includes(t.id));
-    if (!p) return false;
+    const pending = pendingStates.get(t.id);
+    if (!pending) return false;
     toast({ tone: 'info', title: `${t.techNo} 号有一笔停牌 / 复牌 / 休假结果待确认`, body: '先查回或确认作废，再做别的操作' });
-    setTechState({ t, action: ((p.body as { action?: TechStateAction }).action ?? 'suspend') as TechStateAction });
+    setTechState(pending);
     return true;
   };
   const state = (t: BoardTechnician, action: 'sign_in' | 'rest' | 'back' | 'sign_out' | 'leave' | 'resume', ok: string) => {
@@ -229,7 +238,14 @@ export function ClockroomPage() {
   }, [d]);
   // 有条件生效或按状态排：列技师卡片；都没有：原来的看板
   const listMode = techQueryActive(query) || sort !== 'queue';
-  const listed = useMemo(() => sortBoardTechnicians(filterBoardTechnicians(d?.technicians ?? [], query), sort), [d, query, sort]);
+  const listed = useMemo(
+    () =>
+      sortBoardTechnicians(
+        filterBoardTechnicians(d?.technicians ?? [], query).filter((t) => !pendingStates.has(t.id)),
+        sort,
+      ),
+    [d, query, sort, pendingStates],
+  );
   const nextFree = queue.find((t) => !t.busy);
   const serving = (d?.sessions ?? []).filter((s) => s.status === 'serving');
   const waiting = (d?.sessions ?? []).filter((s) => s.status === 'waiting');
@@ -271,6 +287,15 @@ export function ClockroomPage() {
         ) : (
           <>
             <AnnouncerMoved />
+            {pendingStates.size > 0 && (
+              <div role="group" aria-label="技师状态待确认" className="mx-auto flex max-w-[1280px] flex-wrap gap-2 px-5 py-2 md:px-7">
+                {[...pendingStates.values()].map(({ t, action }) => (
+                  <Button key={t.id} size="sm" variant="accent" onClick={() => setTechState({ t, action })} data-testid={`clock-tech-${action}-${t.techNo}`}>
+                    {t.techNo} 号 {t.name} · {{ suspend: '停牌', resume: '复牌', leave: '休假' }[action]}结果待确认
+                  </Button>
+                ))}
+              </div>
+            )}
             <ClockFilters board={d} query={query} onQuery={setQuery} sort={sort} onSort={setSort} counts={counts} shown={listed.length} />
             {listMode ? (
               <FilteredTechs
