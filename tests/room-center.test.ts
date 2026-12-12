@@ -147,6 +147,36 @@ beforeAll(async () => {
 });
 afterAll(async () => ctx.close());
 
+describe('包房服务呼叫', () => {
+  const inbox = '/api/room-center/calls';
+  it('一次点击只有一条呼叫。重复查收不会消失，手动关闭后重发也不会恢复', async () => {
+    const request = { clientKey: randomUUID() };
+    const call = () => api(ctx.app, ctx.clerk, 'POST', on('S301', 'call'), request);
+    const [a, b] = await Promise.all([call(), call()]);
+    expect(a.status).toBe(200);
+    expect(b.body.id).toEqual(a.body.id);
+    const close = inbox + '/' + a.body.id + '/close';
+    for (const cookie of [ctx.owner, ctx.clerk]) {
+      expect((await api(ctx.app, cookie, 'GET', inbox)).body).toMatchObject([{ id: a.body.id, roomCode: 'S301' }]);
+    }
+    expect((await api(ctx.app, manager, 'POST', close)).status).toBe(403);
+    expect((await api(ctx.app, ctx.clerk, 'POST', on('S302', 'call'), request)).status).toBe(409);
+    expect((await api(ctx.app, ctx.owner, 'POST', close)).status).toBe(200);
+    expect((await api(ctx.app, ctx.clerk, 'POST', close)).status).toBe(200);
+    expect((await call()).body.id).toBe(a.body.id);
+    expect((await api(ctx.app, ctx.clerk, 'GET', inbox)).body).toEqual([]);
+    const [row] = await ctx.sql`SELECT called_by,closed_by FROM room_service_calls WHERE id=${a.body.id}`;
+    expect(row).toMatchObject({ calledBy: ctx.clerkId, closedBy: ctx.ownerId });
+  });
+  it('拒绝非服务房、自定类别和无权限的账号', async () => {
+    const body = { clientKey: randomUUID() };
+    expect((await api(ctx.app, ctx.owner, 'POST', on('P201', 'call'), body)).status).toBe(404);
+    expect((await api(ctx.app, ctx.owner, 'POST', on('S301', 'call'), { ...body, category: '其他' })).status).toBe(400);
+    expect((await api(ctx.app, logistics, 'POST', on('S301', 'call'), body)).status).toBe(403);
+    expect((await api(ctx.app, manager, 'GET', inbox)).status).toBe(403);
+  });
+});
+
 describe('房型与数量', () => {
   it('状态的先后（纯函数）：维修 > 在用 > 待清 > 已预订 > 空闲；空间按业态算哪一类；房型的来源与业态要对得上', () => {
     const f = { maintenance: false, inUse: false, dirty: false, booked: false };
@@ -353,6 +383,10 @@ describe('续钟、换房', () => {
     const after = (r.body as RoomCenterBoard).rooms.find((x) => x.code === 'S301')!;
     expect(after.guests[0]!.sessions[0]).toMatchObject({ id: s.id, clocks: 2, minutes: 180, amount: 39600, startedAt: s.startedAt });
     expect(after.amount).toBe(39600);
+    // 包房倒计时尚未结束时，其他终端加钟。过期的下钟请求不能结束新追加的服务。
+    expect((await api(ctx.app, ctx.clerk, 'POST', '/api/clockroom/sessions/' + s.id + '/finish', { spaceId: card.spaceId, clocks: s.clocks, minutes: s.minutes })).body.error.code).toBe(
+      'SESSION_CHANGED',
+    );
     expect(new Date(after.plannedEnd!).getTime() - new Date(card.plannedEnd!).getTime()).toBe(90 * 60_000);
     const n = await counts();
     expect((await api(ctx.app, ctx.clerk, 'POST', on('S301', 'extend'), body)).status).toBe(200);

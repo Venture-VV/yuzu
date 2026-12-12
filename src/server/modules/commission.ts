@@ -92,12 +92,19 @@ export async function settledTechnicianLines(db: Db, from: string, to: string): 
 
 /** 每条明细的提成（按结账时刻的规则；冲回的取同一规则再取负数） */
 export async function withCommission(db: Db, lines: CommissionLine[]) {
+  return (await commissionBreakdown(db, lines)).lines;
+}
+
+/** 绩效页分列默认提成与项目单设提成，归类也要用原结账时刻的规则。 */
+export async function commissionBreakdown(db: Db, lines: CommissionLine[]) {
   const list = await versions(db);
-  return lines.map((l) => {
+  const calculated = lines.map((l) => {
     const { rules, versionId } = rulesAt(list, new Date(l.checkoutAt));
     const c = lineCommission(rules, { itemId: l.itemId, tier: l.tier, quantity: l.quantity, amount: l.amount, callType: l.callType });
-    return { ...l, versionId, base: l.sign * c.base, bonus: l.sign * c.bonus };
+    const itemOverride = l.itemId !== null && !!rules.items[String(l.itemId)];
+    return { ...l, versionId, itemOverride, base: l.sign * c.base, bonus: l.sign * c.bonus };
   });
+  return { lines: calculated, current: normalize(list.at(-1)?.rules) };
 }
 
 const baseInput = z.discriminatedUnion('kind', [

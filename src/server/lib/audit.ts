@@ -162,6 +162,7 @@ export type AuditAction =
   | 'usage_end'
   | 'usage_cancel'
   | 'booking_create'
+  | 'booking_follow_up'
   | 'booking_confirm'
   | 'booking_reschedule'
   | 'booking_cancel'

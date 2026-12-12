@@ -2,6 +2,8 @@
 // 只是把原来点卡片就做的那一下（登记、开单、入住、看入住单、改房态、看详情）挪到这里的主按钮上，外加「详情、动作与历史」与「点单」：
 // 功能、权限、颜色都不变——主按钮做的就是原来点卡片做的（open），详情按钮就是原来卡片右上角的「详情」（openDetail）。
 
+import { Link } from 'react-router';
+import { useCan } from '../../lib/session';
 import { ChevronRight, CupSoda, DoorOpen, X } from 'lucide-react';
 import { elapsedText, ROOM_STATUS_LABELS, type RoomCard } from '@shared/room-center';
 import { cn, formatTime } from '../../lib/utils';
@@ -53,6 +55,7 @@ export function RoomPanel({
   onDetail: () => void;
   onOrder?: () => void;
 }) {
+  const can = useCan();
   const m = STATUS_META[room.status];
   const rows: [string, string][] = [
     ['状态', ROOM_STATUS_LABELS[room.status]],
@@ -117,6 +120,15 @@ export function RoomPanel({
         <Button variant="primary" icon={<DoorOpen className="size-4" />} className="h-11" onClick={onGo} data-testid="rc-panel-go">
           {label}
         </Button>
+        {room.kind === 'service' && can('technician.dispatch') && (
+          <Link
+            className="flex h-11 items-center justify-center rounded-lg border border-line-strong font-bold text-pine hover:bg-paper"
+            data-testid="room-terminal-link"
+            to={'/crm/room-center/terminal/' + room.spaceId}
+          >
+            包房 PC 端
+          </Link>
+        )}
         {onOrder && (
           <Button variant="secondary" icon={<CupSoda className="size-4" />} className="h-11" onClick={onOrder} data-testid="rc-panel-order">
             点单（水吧、果吧）

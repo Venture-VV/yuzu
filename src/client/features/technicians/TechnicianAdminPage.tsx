@@ -1,8 +1,12 @@
-// 技师管理（8.1.15，《浴族系统需求汇总》技师 3，docs/TECHNICIANS_V8115.md 第 4 节）：门店页面，五个页签——
+// 技师管理（8.1.15，《浴族系统需求汇总》技师 3，docs/TECHNICIANS_V8115.md 第 4 节）：门店页面，页签——
 // 技师名册、技师组别、技师班次（班次、排班表、临时调班）、休假名册（申请、审批），技师榜单（docs/TECH_RANKING.md）。
 // 看：有「维护技师名册」或钟房权限的都能进；改名册、组别、班次、排班与审批休假要「维护技师名册」，申请与撤回休假钟房的岗位就能做。
 // 技师的规则、提成、哪些项目需要技师仍在「后台 → 技师」（当班不会动的）。
 
+import { canManageTechnicianPerformance } from '@shared/technician-access';
+import { useTechnicianUpdates } from './useTechnicianUpdates';
+import { TechnicianBookingsTab } from './TechnicianBookingsTab';
+import { PerformanceTab } from './PerformanceTab';
 import { Link, Navigate } from 'react-router';
 import { Hourglass, Settings2 } from 'lucide-react';
 import { ADMIN_SECTIONS } from '@shared/admin';
@@ -27,6 +31,8 @@ export function TechnicianAdminPage() {
   const can = useCan();
   const allowed = can('technician.manage') || can('technician.dispatch');
   // 技师榜单（docs/TECH_RANKING.md，TR1）：只有「技师上钟轮播」的进来只看榜单
+  const performance = canManageTechnicianPerformance(session.staff);
+  useTechnicianUpdates(session.technicians && (allowed || can('technician.board')));
   const rankingOnly = !allowed && can('technician.board');
   const view = useTechAdmin(allowed && session.technicians);
   if (!allowed && !rankingOnly) return <Navigate to="/crm" replace />;
@@ -57,6 +63,9 @@ export function TechnicianAdminPage() {
   const v = view.data;
   const tabs: SubTab[] = [
     { key: 'roster', label: '技师名册', testId: 'tech-tab-roster' },
+    { key: 'departed', label: '离职', testId: 'tech-tab-departed' },
+    ...(performance ? [{ key: 'performance', label: '提成绩效', testId: 'tech-tab-performance' }] : []),
+    ...(can('booking.manage') ? [{ key: 'bookings', label: '预约技师', testId: 'tech-tab-bookings' }] : []),
     { key: 'groups', label: '技师组别', testId: 'tech-tab-groups' },
     { key: 'shifts', label: '技师班次', testId: 'tech-tab-shifts' },
     { key: 'leaves', label: '休假名册', badge: v?.pendingLeaves, testId: 'tech-tab-leaves' },
@@ -97,13 +106,26 @@ export function TechnicianAdminPage() {
           ) : (
             <SubTabPage tabs={tabs} base={TECH_ADMIN_PATH} label="技师管理的页签">
               {!v.canManage && (
-                <Notice tone="info" title="只能看，能替技师申请休假" className="mb-4" data-testid="tech-admin-readonly">
+                <Notice tone="info" title="名册只读，可替技师申请休假" className="mb-4" data-testid="tech-admin-readonly">
                   改名册、组别、班次、排班与审批休假要「维护技师名册」权限（默认店主、店总）。
                 </Notice>
               )}
               <SubPane tab="roster">
                 <RosterTab view={v} />
               </SubPane>
+              <SubPane tab="departed" lazy>
+                <RosterTab view={v} departed />
+              </SubPane>
+              {performance && (
+                <SubPane tab="performance" lazy>
+                  <PerformanceTab />
+                </SubPane>
+              )}
+              {can('booking.manage') && (
+                <SubPane tab="bookings" lazy>
+                  <TechnicianBookingsTab view={v} />
+                </SubPane>
+              )}
               <SubPane tab="groups" lazy>
                 <GroupsTab view={v} />
               </SubPane>

@@ -366,7 +366,7 @@ export async function locateSession(tx: Tx, sessionId: number, source: 'session_
 }
 
 /** 下钟、退钟、结账时一起下钟：技师回技师休息区；没设休息区（或开关关着）的离开那间房、位置不明；客人不动 */
-export async function locateSessionEnd(tx: Tx, sessions: { id: number; technicianId: number; spaceId: number | null }[], c: LocateContext) {
+export async function locateSessionEnd(tx: Tx, sessions: { id: number; technicianId: number; spaceId: number | null; signedOut?: boolean }[], c: LocateContext) {
   if (sessions.length === 0) return;
   await quietly(tx, '下钟', async (sp) => {
     const rules = await loadLocationRules(sp);
@@ -374,7 +374,8 @@ export async function locateSessionEnd(tx: Tx, sessions: { id: number; technicia
     const events: NewEvent[] = [];
     for (const s of sessions) {
       const ref = { type: 'technician_session' as const, id: s.id };
-      if (rest) events.push({ subject: { technicianId: s.technicianId }, kind: 'at', place: rest, source: 'session_end', ref, at: c.at, staffId: c.staffId });
+      if (s.signedOut) events.push({ subject: { technicianId: s.technicianId }, kind: 'gone', place: null, source: 'sign_out', ref, at: c.at, staffId: c.staffId });
+      else if (rest) events.push({ subject: { technicianId: s.technicianId }, kind: 'at', place: rest, source: 'session_end', ref, at: c.at, staffId: c.staffId });
       else if (s.spaceId) {
         const room = await spacePlaceAny(sp, s.spaceId);
         if (room) events.push({ subject: { technicianId: s.technicianId }, kind: 'left', place: room, source: 'session_end', ref, at: c.at, staffId: c.staffId });

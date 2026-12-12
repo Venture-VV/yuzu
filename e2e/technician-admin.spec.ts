@@ -320,6 +320,38 @@ test.describe('8.1.16 技师：钟房搜索筛选、排位播报、技师管理'
       await expect(card).toContainText('组长：T1 号 张小明');
       expect((await stateOf(page, 'T3')).groupName).toBe(GROUP);
 
+      // 复用刚保存的组，搜索技师、登记未来预约、筛状态，最后取消释放时段。
+      await page.getByTestId('tech-tab-bookings').click();
+      const bookings = page.getByTestId('tech-bookings');
+      await bookings.getByTestId('tech-booking-group').selectOption({ label: GROUP });
+      await bookings.getByTestId('tech-booking-search').fill('zxm');
+      await expect(bookings).toContainText('1 位在职技师');
+      await bookings.getByRole('button', { name: '后一天' }).click();
+      await bookings.getByTestId('tech-booking-new').click();
+      const form = page.getByTestId('tech-booking-create');
+      await expect(form.locator('#tb-tech')).toHaveValue(String(ids.T1));
+      await form.locator('#tb-name').fill(`预约客人${RUN}`);
+      await form.locator('#tb-type').selectOption('invitation');
+      await form.locator('#tb-step').selectOption('acceptance');
+      await form.getByTestId('booking-slots').locator('button:enabled').first().click();
+      await expect(page.getByTestId('tech-booking-submit')).toBeDisabled();
+      await form.locator('#tb-phone').fill('13900001234');
+      await page.getByTestId('tech-booking-submit').click();
+      const reservation = bookings.getByRole('row').filter({ hasText: `预约客人${RUN}` });
+      await expect(reservation).toContainText('技师邀约');
+      await bookings.getByTestId('tech-booking-status').selectOption('ready');
+      await expect(reservation).toHaveCount(0);
+      await bookings.getByTestId('tech-booking-status').selectOption('acceptance');
+      await reservation.getByRole('button', { name: '接单' }).click();
+      await page.getByTestId('booking-action-submit').click();
+      await expect(reservation).toHaveCount(0);
+      await bookings.getByTestId('tech-booking-status').selectOption('');
+      await expect(reservation).toContainText('待确认');
+      await reservation.getByRole('button', { name: '取消' }).click();
+      await page.getByTestId('booking-cancel-reason').fill('合成客人改期');
+      await page.getByTestId('booking-action-submit').click();
+      await expect(reservation).toContainText('已取消');
+
       // ③ 班次：新建班次 → 下周一给 T1 排上 → 改成排休要写原因（记成临时调班）→ 改动记录里都有
       await page.getByTestId('tech-tab-shifts').click();
       await page.getByTestId('tech-shift-new').click();

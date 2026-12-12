@@ -1,4 +1,4 @@
-// 规则总表：散在各分区的设置列在一张表里——当前值、默认值、是否改过、谁在什么时候改的、去哪里改。只读。
+// 规则总表：散在各分区的设置列在一张表里——当前值、默认值、是否改过、谁在什么时候改的、去哪里改。班次结束自动下牌按岗位提供开关。
 
 import { useErpAccess } from '../erp/access';
 import { useMemo, useState } from 'react';
@@ -6,6 +6,9 @@ import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router';
 import { Search } from 'lucide-react';
 import { ADMIN_SECTIONS, RULE_GROUPS, type RuleEntry, type RuleGroup } from '@shared/admin';
+import { SHIFT_END_KEY } from '@shared/stores';
+import { canManageTechnicianPerformance } from '@shared/technician-access';
+import { ShiftEndRule } from '../technicians/ShiftEndRule';
 import { api } from '../../lib/api';
 import { useSession } from '../../lib/session';
 import { cn, formatDateTime } from '../../lib/utils';
@@ -66,7 +69,11 @@ export function RuleCatalog() {
                       {r.hint && <p className="text-[12px] text-ink-3">{r.hint}</p>}
                     </div>
                     <div className="min-w-0 text-[13.5px]">
-                      <p className={cn('break-words', r.isDefault ? 'text-ink-2' : 'font-semibold text-ink')}>{r.value}</p>
+                      {r.key === SHIFT_END_KEY && canManageTechnicianPerformance(session.staff) ? (
+                        <ShiftEndRule inline />
+                      ) : (
+                        <p className={cn('break-words', r.isDefault ? 'text-ink-2' : 'font-semibold text-ink')}>{r.value}</p>
+                      )}
                       {!r.isDefault && <p className="text-[12px] text-ink-3">默认：{r.defaultValue}</p>}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 md:max-w-[300px] md:justify-end">

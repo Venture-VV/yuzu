@@ -11,6 +11,8 @@ import {
   BOOKING_KIND_LABELS,
   BOOKING_SOURCE_LABELS,
   BOOKING_STATUS_LABELS,
+  TECH_BOOKING_STATUS_LABELS,
+  technicianBookingStatus,
   DEFAULT_BOOKING_RULES,
   MAX_BOOKING_GUESTS,
   MAX_BOOKING_NOTE,
@@ -62,7 +64,7 @@ export function BookingsPage() {
   const lastDay = shiftDate(session.today, ahead);
   // 新建预约填到一半关掉（或时段没取回来先关掉）：再打开时已填的会员、项目、技师、人数、备注都还在（需求 3）；约成了才清掉
   const [draft, setDraft] = useState<CreateDraft | null>(null);
-  const [acting, setActing] = useState<{ booking: BookingDetail; action: Action } | null>(null);
+  const [acting, setActing] = useState<{ booking: BookingDetail; action: BookingAction } | null>(null);
   // 待确认的改动：回到那张预约单（顶部提醒点进来带 b=编号）
   useEffect(() => {
     if (!focus || !board.data) return;
@@ -169,19 +171,25 @@ export function BookingsPage() {
   );
 }
 
-type Action = 'confirm' | 'reschedule' | 'arrive' | 'cancel' | 'no_show';
+export type BookingAction = 'follow_up' | 'confirm' | 'reschedule' | 'arrive' | 'cancel' | 'no_show';
 
-function BookingRow({ b, focused, onAction }: { b: BookingDetail; focused: boolean; onAction: (a: Action) => void }) {
+export function bookingFollowUp(b: BookingDetail) {
+  const step = b.status === 'pending' && b.technicianBooking?.followUp;
+  return step === 'payment' ? '核对支付' : step === 'acceptance' ? '接单' : null;
+}
+
+function BookingRow({ b, focused, onAction }: { b: BookingDetail; focused: boolean; onAction: (a: BookingAction) => void }) {
+  const followUp = bookingFollowUp(b);
   const open = b.status === 'pending' || b.status === 'confirmed';
   const who = b.memberName ? `${b.memberName}（会员）` : [b.guestName, b.guestPhone].filter(Boolean).join(' ');
-  const what = b.kind === 'technician' ? `${b.itemName} · ${b.technicianText}` : b.kind === 'space' ? `${b.spaceCode} ${b.spaceName}` : b.roomTypeName;
+  const what = b.kind === 'technician' ? `${b.itemName ?? '到店再定'} · ${b.technicianText}` : b.kind === 'space' ? `${b.spaceCode} ${b.spaceName}` : b.roomTypeName;
   return (
     <div id={`booking-${b.id}`} className={cn('flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3 text-[13.5px]', focused && 'bg-yuzu-tint')} data-testid={`booking-row-${b.bookingNo}`}>
       <span className="num w-28 font-bold">
         {formatTime(b.startsAt)}
         {b.kind !== 'room' && <span className="font-normal text-ink-3">–{formatTime(b.endsAt)}</span>}
       </span>
-      <Badge tone={STATUS_TONE[b.status]}>{BOOKING_STATUS_LABELS[b.status]}</Badge>
+      <Badge tone={STATUS_TONE[b.status]}>{followUp ? TECH_BOOKING_STATUS_LABELS[technicianBookingStatus(b)] : BOOKING_STATUS_LABELS[b.status]}</Badge>
       <span className="min-w-0 flex-1 truncate">
         <span className="font-semibold">{what}</span> · {who} · {b.guests} 人{b.kind === 'room' && b.holdUntil && <span className="text-ink-3"> · 保留到 {formatTime(b.holdUntil)}</span>}
         {b.note && <span className="text-ink-3"> · {b.note}</span>}
@@ -195,13 +203,15 @@ function BookingRow({ b, focused, onAction }: { b: BookingDetail; focused: boole
       {open && (
         <span className="flex flex-wrap gap-1.5">
           {b.status === 'pending' && (
-            <Button size="sm" variant="primary" onClick={() => onAction('confirm')} data-testid={`booking-confirm-${b.bookingNo}`}>
-              确认
+            <Button size="sm" variant="primary" onClick={() => onAction(followUp ? 'follow_up' : 'confirm')} data-testid={`booking-confirm-${b.bookingNo}`}>
+              {followUp ?? '确认'}
             </Button>
           )}
-          <Button size="sm" variant="primary" onClick={() => onAction('arrive')} data-testid={`booking-arrive-${b.bookingNo}`}>
-            到店
-          </Button>
+          {(!b.technicianBooking || b.status === 'confirmed') && (
+            <Button size="sm" variant="primary" onClick={() => onAction('arrive')} data-testid={`booking-arrive-${b.bookingNo}`}>
+              到店
+            </Button>
+          )}
           <Button size="sm" variant="secondary" onClick={() => onAction('reschedule')} data-testid={`booking-reschedule-${b.bookingNo}`}>
             改时间
           </Button>
@@ -238,7 +248,7 @@ function BookingRow({ b, focused, onAction }: { b: BookingDetail; focused: boole
  * 三种状态分开（需求 3）：正在取（骨架）、没取回来（写明加载失败 + 重试，原来会一直停在骨架上）、这一天真的没有能约的时段（一句话）。
  * 重试只重发时段这一个请求，弹窗里已经填的都不动。
  */
-function SlotPicker({ kind, query, value, onChange }: { kind: BookingKind; query: UseQueryResult<BookingSlot[]>; value: string | null; onChange: (iso: string) => void }) {
+export function SlotPicker({ kind, query, value, onChange }: { kind: BookingKind; query: UseQueryResult<BookingSlot[]>; value: string | null; onChange: (iso: string) => void }) {
   const slots = query.data;
   if (!slots) {
     if (query.isError)
@@ -314,8 +324,16 @@ function SlotPicker({ kind, query, value, onChange }: { kind: BookingKind; query
   );
 }
 
-function useSlots(q: { kind: BookingKind; date: string; itemId?: number | null; technicianId?: number | null; spaceId?: number | null; roomTypeId?: number | null; durationMinutes?: number | null }) {
-  const ready = q.kind === 'technician' ? !!q.itemId : q.kind === 'space' ? !!q.spaceId : !!q.roomTypeId;
+export function useSlots(q: {
+  kind: BookingKind;
+  date: string;
+  itemId?: number | null;
+  technicianId?: number | null;
+  spaceId?: number | null;
+  roomTypeId?: number | null;
+  durationMinutes?: number | null;
+}) {
+  const ready = !!q.date && (q.kind === 'technician' ? !!q.itemId || !!q.technicianId : q.kind === 'space' ? !!q.spaceId : !!q.roomTypeId);
   const params = new URLSearchParams({ kind: q.kind, date: q.date });
   if (q.itemId) params.set('itemId', String(q.itemId));
   if (q.technicianId) params.set('technicianId', String(q.technicianId));
@@ -396,7 +414,7 @@ function CreateBookingDialog({
     for (const i of itemList) map.set(i.category, [...(map.get(i.category) ?? []), i]);
     return [...map];
   }, [itemList]);
-  const slots = useSlots({ kind, date: day, itemId, technicianId, spaceId, roomTypeId, durationMinutes: kind === 'space' ? duration : null });
+  const slots = useSlots({ kind, date: day, itemId, technicianId: itemId ? technicianId : null, spaceId, roomTypeId, durationMinutes: kind === 'space' ? duration : null });
   const found = useQuery({
     queryKey: ['bookings', 'members', term],
     queryFn: () => api.get<MemberSummary[]>(`/api/members?q=${encodeURIComponent(term)}&limit=8`),
@@ -701,15 +719,17 @@ function CreateBookingDialog({
   );
 }
 
-const ACTION_TITLES: Record<Action, string> = { confirm: '确认预约', reschedule: '改时间', arrive: '到店', cancel: '取消预约', no_show: '记爽约' };
+const ACTION_TITLES: Record<BookingAction, string> = { follow_up: '跟进预约', confirm: '确认预约', reschedule: '改时间', arrive: '到店', cancel: '取消预约', no_show: '记爽约' };
 
-function BookingActionDialog({ board, booking: b, action, onClose }: { board: BookingBoard; booking: BookingDetail; action: Action; onClose: () => void }) {
+export function BookingActionDialog({ board, booking: b, action, onClose }: { board: BookingBoard; booking: BookingDetail; action: BookingAction; onClose: () => void }) {
   const session = useSession();
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
+  const dispatchAllowed = session.permissions.includes('technician.dispatch');
   // 8.0.8（A04）：这位会员此刻在店的，手牌自动带出（可改）
-  const [tag, setTag] = useState(action === 'arrive' ? (b.memberOpenTag ?? '') : '');
+  const [tag, setTag] = useState(action === 'arrive' ? (b.memberOpenTag ?? b.technicianBooking?.tagCode ?? '') : '');
+  const title = action === 'follow_up' ? (bookingFollowUp(b) ?? ACTION_TITLES[action]) : ACTION_TITLES[action];
   const [reason, setReason] = useState('');
   const cancelReasons = useReasons('bookingCancelReasons');
   const [date, setDate] = useState(b.businessDate);
@@ -732,18 +752,22 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
   const ok = action === 'arrive' ? TAG_CODE_PATTERN.test(tagCode) : action === 'cancel' ? reason.trim().length >= 2 : action === 'reschedule' ? !!startsAt : true;
   const finish = (r: BookingDetail) => {
     void qc.invalidateQueries({ queryKey: ['bookings'] });
-    toast({ tone: 'success', title: `${b.bookingNo} ${BOOKING_STATUS_LABELS[r.status]}`, body: r.arrivalRef ? `已开使用单 ${r.arrivalRef}` : undefined });
+    toast({
+      tone: 'success',
+      title: `${b.bookingNo} ${r.technicianBooking ? TECH_BOOKING_STATUS_LABELS[technicianBookingStatus(r)] : BOOKING_STATUS_LABELS[r.status]}`,
+      body: r.arrivalRef ? `已开使用单 ${r.arrivalRef}` : undefined,
+    });
     onClose();
     // 8.0.8（A04）：到店后一步到位——技师预约直接打开派钟、客房预约到客房页挑这个房型的空房（带着手牌、项目、技师、房型）
     if (action === 'arrive' && r.status === 'arrived' && !r.service) {
-      if (r.kind === 'technician') navigate(`/crm/clockroom?booking=${r.id}`);
+      if (r.kind === 'technician' && dispatchAllowed) navigate(`/crm/clockroom?booking=${r.id}`);
       if (r.kind === 'room') navigate(`/crm/room-center?booking=${r.id}`);
     }
   };
   const submit = async () => {
     if (!ok) return;
     const body =
-      action === 'confirm'
+      action === 'confirm' || action === 'follow_up'
         ? { action, expectedVersion: b.version }
         : action === 'reschedule'
           ? { action, expectedVersion: b.version, startsAt, ...(b.kind === 'technician' ? { technicianId } : {}), ...(b.kind === 'space' ? { durationMinutes: duration } : {}) }
@@ -756,7 +780,7 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
       url: `/api/bookings/${b.id}/change`,
       body: { clientKey: key, ...body },
       tagCodes: [b.bookingNo],
-      summary: `${ACTION_TITLES[action]} ${b.bookingNo}`,
+      summary: `${title} ${b.bookingNo}`,
       amount: null,
     }));
     if (r) finish(r);
@@ -764,14 +788,16 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
   const hint = useMemo(() => {
     if (action !== 'arrive') return null;
     if (b.kind === 'space') return `到店即在 ${b.spaceCode} 开使用单（开单即占用），使用人是这张手牌。`;
+    if (b.kind === 'technician' && !dispatchAllowed) return '到店后请通知钟房派钟。';
+    if (b.kind === 'technician' && !b.itemId) return '到店后直接打开钟房派钟，手牌和技师已带入，请再选择项目。';
     if (b.kind === 'technician') return '到店后直接打开钟房派钟，手牌、项目、技师都带好（约了技师按点钟，没约按轮钟）。';
     return '到店后打开客房页，标出这个房型的空房，点一间就入住（手牌、人数带好）。';
-  }, [action, b]);
+  }, [action, b, dispatchAllowed]);
   return (
     <Dialog
       open
       onClose={op.busy ? () => {} : onClose}
-      title={`${ACTION_TITLES[action]} · ${b.bookingNo}`}
+      title={`${title} · ${b.bookingNo}`}
       description={`${formatTime(b.startsAt)} · ${BOOKING_KIND_LABELS[b.kind]} · ${b.memberName ?? b.guestName ?? ''}`}
       footer={
         <>
@@ -786,7 +812,7 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
             onClick={submit}
             data-testid="booking-action-submit"
           >
-            {ACTION_TITLES[action]}
+            {title}
           </Button>
         </>
       }
@@ -813,7 +839,12 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
             {board.rules.noShowBanDays > 0 && `；会员 ${board.rules.noShowWindowDays} 天内爽约 ${board.rules.noShowLimit} 次，之后 ${board.rules.noShowBanDays} 天不能在小程序预约`}。
           </Notice>
         )}
-        {action === 'confirm' && <p className="text-[13.5px]">确认后顾客在小程序看到「已预约」。</p>}
+        {action === 'follow_up' && (
+          <p className="text-[13.5px]">
+            {b.technicianBooking?.followUp === 'payment' ? '请先核对线下支付情况。确认后转为待接单，本操作不会收款或生成支付流水。' : '请核对技师和时段。接单后转为待确认。'}
+          </p>
+        )}
+        {action === 'confirm' && <p className="text-[13.5px]">{b.technicianBooking ? '与客人确认后，预约转为待使用。' : '确认后顾客在小程序看到「已预约」。'}</p>}
         {action === 'reschedule' && (
           <>
             <Field label="日期" htmlFor="booking-date">
@@ -837,7 +868,7 @@ function BookingActionDialog({ board, booking: b, action, onClose }: { board: Bo
                     setStartsAt(null);
                   }}
                 >
-                  <option value="">不指定</option>
+                  {!b.technicianBooking && <option value="">不指定</option>}
                   {board.technicians.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.techNo} 号 {t.name}

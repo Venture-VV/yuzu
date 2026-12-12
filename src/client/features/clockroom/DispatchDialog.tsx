@@ -28,6 +28,7 @@ const doneOnFound = (found: { found: true } | { found: false }) => (found.found 
 export interface DispatchPrefill {
   tagCode?: string;
   itemId?: number;
+  tier?: PriceTier;
   technicianId?: number | null;
   callType?: CallType;
   bookingId?: number;
@@ -44,7 +45,7 @@ const listFilterOf = (t: BoardTechnician): Exclude<ListFilter, 'all'> | null => 
 };
 const LIST_FILTER_LABELS: Record<ListFilter, string> = { all: '全部', idle: TECH_FILTER_LABELS.idle, serving: '上钟中', rest: TECH_FILTER_LABELS.rest };
 /** 能派钟的技师：在职、没停牌、当天在岗或休息（休假、未上牌的不能派） */
-const dispatchable = (t: BoardTechnician) => t.active && !t.suspendedAt && (t.state === 'on' || t.state === 'rest');
+const dispatchable = (t: BoardTechnician) => t.active && !t.shiftEnded && !t.suspendedAt && (t.state === 'on' || t.state === 'rest');
 
 export function DispatchDialog({
   open,
@@ -86,7 +87,7 @@ export function DispatchDialog({
     setTarget(assign);
     setTagText(assign?.tagCode ?? prefill?.tagCode ?? '');
     setItemId(assign?.itemId ?? prefill?.itemId ?? null);
-    setTier(assign?.tier ?? null);
+    setTier(assign?.tier ?? prefill?.tier ?? null);
     setQuantity(assign?.quantity ?? 1);
     setCallType(prefill?.callType ?? board.techRules.defaultCallType);
     setTechnicianId(null);
@@ -112,7 +113,7 @@ export function DispatchDialog({
   // 轮钟：在岗、空闲、能做这个项目的技师按排位；第一位就是该派的
   const shape = item ? { category: item.category, prices: item.prices } : null;
   const eligible = board.technicians
-    .filter((t) => t.state === 'on' && !t.busy && !t.suspendedAt && shape && !canServe(t, shape, board.techRules.tierByGrade) && tierOk(t))
+    .filter((t) => t.position !== null && !t.busy && !t.suspendedAt && shape && !canServe(t, shape, board.techRules.tierByGrade) && tierOk(t))
     .sort((a, b) => a.position! - b.position!);
   const filtered = (list: BoardTechnician[]) => list.filter((t) => (gender === 'all' || t.gender === gender) && (listFilter === 'all' || listFilterOf(t) === listFilter));
   const rotationList = filtered(eligible);
@@ -125,7 +126,7 @@ export function DispatchDialog({
     () => setTechnicianId(callType === 'rotation' ? (rotationList[0]?.id ?? null) : prefill?.technicianId && (!prefill.itemId || prefill.itemId === itemId) ? prefill.technicianId : null),
     [itemId, callType, gender, listFilter, target?.lineId],
   );
-  const tech = board.technicians.find((t) => t.id === technicianId) ?? null;
+  const tech = board.technicians.find((t) => t.id === technicianId && !t.shiftEnded) ?? null;
   const skipping = callType === 'rotation' && !!tech && !!firstEligible && tech.id !== firstEligible.id;
   const why = tech && shape ? canServe(tech, shape, board.techRules.tierByGrade) : null;
   const chosenTier: PriceTier | null = item ? (fixedTier ?? (tech ? tierFor(tech, item, tier ?? item.prices[0]!.tier, board.techRules.tierByGrade) : (tier ?? item.prices[0]!.tier))) : null;
@@ -517,7 +518,7 @@ export function TransferDialog({ session: s, board, onClose, onDone }: { session
   const tierOk = (t: BoardTechnician) => !fixedTier || !item || tierFor(t, item, fixedTier, board.techRules.tierByGrade) === fixedTier;
   const shape = item ? { category: item.category, prices: item.prices } : null;
   const eligible = board.technicians
-    .filter((t) => t.id !== s.technicianId && t.state === 'on' && !t.busy && !t.suspendedAt && shape && !canServe(t, shape, board.techRules.tierByGrade) && tierOk(t))
+    .filter((t) => t.id !== s.technicianId && t.position !== null && !t.busy && !t.suspendedAt && shape && !canServe(t, shape, board.techRules.tierByGrade) && tierOk(t))
     .sort((a, b) => a.position! - b.position!);
   const designatedBase = board.technicians
     .filter((t) => t.id !== s.technicianId && dispatchable(t) && tierOk(t))
@@ -525,7 +526,7 @@ export function TransferDialog({ session: s, board, onClose, onDone }: { session
   const base = callType === 'rotation' ? eligible : designatedBase;
   const list = base.filter((t) => listFilter === 'all' || listFilterOf(t) === listFilter);
   const firstEligible = eligible[0] ?? null;
-  const tech = board.technicians.find((t) => t.id === technicianId) ?? null;
+  const tech = board.technicians.find((t) => t.id === technicianId && !t.shiftEnded) ?? null;
   const skipping = callType === 'rotation' && !!tech && !!firstEligible && tech.id !== firstEligible.id;
   const cant = tech && shape ? canServe(tech, shape, board.techRules.tierByGrade) : null;
   const problem = !visit.data

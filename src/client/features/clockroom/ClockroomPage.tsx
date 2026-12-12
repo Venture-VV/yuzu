@@ -3,6 +3,7 @@
 // 8.1.15（docs/TECHNICIANS_V8115.md）：顶上是搜索、筛选（ClockFilters.tsx；排位播报 回测整改起是单独的页面 AnnouncerPage.tsx）；有条件生效或按状态排时
 // 下面列技师卡片，没有时是原来的看板。技师的花名、类型、组别、今天的班与休假单来自技师管理。
 
+import { useTechnicianUpdates } from '../technicians/useTechnicianUpdates';
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router';
@@ -94,6 +95,7 @@ const mmss = (ms: number) => {
 };
 
 export function ClockroomPage() {
+  useTechnicianUpdates();
   const session = useSession();
   const can = useCan();
   const qc = useQueryClient();
@@ -144,10 +146,11 @@ export function ClockroomPage() {
     setPrefill({
       tagCode: b.arrivalTagCode ?? undefined,
       itemId: b.itemId ?? undefined,
+      tier: b.technicianBooking?.tier ?? undefined,
       technicianId: b.technicianId,
       callType: b.technicianId ? 'designated' : 'rotation',
       bookingId: b.id,
-      note: `预约 ${b.bookingNo} 到店（${b.memberName ?? b.guestName ?? '散客'}）：手牌、项目${b.technicianId ? '、技师' : ''}已带好`,
+      note: `预约 ${b.bookingNo} 到店（${b.memberName ?? b.guestName ?? '散客'}）：手牌${b.itemId ? '、项目' : ''}${b.technicianId ? '、技师' : ''}已带好${b.itemId ? '' : '，请选择项目'}`,
     });
     const pend = data.pending.find((p) => p.tagCode === b.arrivalTagCode && p.itemId === b.itemId);
     if (pend) setAssigning(pend);
@@ -209,9 +212,9 @@ export function ClockroomPage() {
     run(`call-${t.id}`, () => api.post<ClockroomBoard>('/api/clockroom/calls', { technicianId: t.id, ...(s ? { sessionId: s.id } : {}) }), `已叫 ${t.techNo} 号`);
 
   const d = board.data;
-  const queue = useMemo(() => (d?.technicians ?? []).filter((t) => t.state === 'on').sort((a, b) => a.position! - b.position!), [d]);
-  const resting = (d?.technicians ?? []).filter((t) => t.state === 'rest');
-  const off = (d?.technicians ?? []).filter((t) => t.state === 'off' && t.active && !t.suspendedAt);
+  const queue = useMemo(() => (d?.technicians ?? []).filter((t) => t.position !== null).sort((a, b) => a.position! - b.position!), [d]);
+  const resting = (d?.technicians ?? []).filter((t) => t.state === 'rest' && !t.shiftEnded);
+  const off = (d?.technicians ?? []).filter((t) => t.state === 'off' && !t.shiftEnded && t.active && !t.suspendedAt);
   const onLeave = (d?.technicians ?? []).filter((t) => t.state === 'leave' && t.active && !t.suspendedAt);
   const suspended = (d?.technicians ?? []).filter((t) => t.suspendedAt && t.active);
   const pending = d?.pending ?? [];
@@ -400,7 +403,7 @@ export function ClockroomPage() {
                       未上牌 {off.length ? `${off.length} 人` : ''}
                     </SectionTitle>
                     {off.length === 0 ? (
-                      <p className="mt-2 text-[12.5px] text-ink-3">在职技师都已上牌</p>
+                      <p className="mt-2 text-[12.5px] text-ink-3">没有待上牌的技师</p>
                     ) : (
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {off.map((t) => (
@@ -467,6 +470,7 @@ export function ClockroomPage() {
                             key={s.id}
                             s={s}
                             now={now}
+                            shiftEnded={d.technicians.find((t) => t.id === s.technicianId)?.shiftEnded}
                             remindMinutes={d.rules.remindMinutes}
                             busy={busy}
                             canPost={can('frontdesk.operate')}
@@ -508,6 +512,7 @@ export function ClockroomPage() {
                                   size="sm"
                                   variant="secondary"
                                   icon={<Megaphone className="size-3.5" />}
+                                  disabled={t?.shiftEnded}
                                   loading={busy === `call-${s.technicianId}`}
                                   onClick={() => void call({ id: s.technicianId, techNo: s.techNo }, s)}
                                   data-testid={`clock-call-${s.sessionNo}`}
@@ -696,6 +701,7 @@ function QueueRow({
         {techName(t)}
         <span className={cn('ml-1 text-[12px]', t.gender === 'female' ? 'text-clay' : 'text-lake')}>{t.gender === 'female' ? '女' : '男'}</span>
       </span>
+      {t.retainedOnDuty && <Badge tone="pine">当班 · 手动下牌</Badge>}
       {next && <Badge tone="pine">下一位</Badge>}
       {s ? (
         <span className={cn('text-[12px] font-semibold', s.status === 'serving' ? (left !== null && left < 0 ? 'text-clay' : 'text-yuzu-deep') : 'text-lake')}>
@@ -753,6 +759,7 @@ function QueueRow({
 
 function ServingCard({
   s,
+  shiftEnded,
   now,
   remindMinutes,
   busy,
@@ -764,6 +771,7 @@ function ServingCard({
   onTransfer,
 }: {
   s: BoardSession;
+  shiftEnded?: boolean;
   now: number;
   remindMinutes: number;
   busy: string | null;
@@ -790,8 +798,9 @@ function ServingCard({
       <p className="mt-1 truncate text-[13px] text-ink-2">
         <span className="num font-bold">{s.tagCode}</span> {s.guest} · {s.itemName} × {s.clocks}
       </p>
-      <div className="mt-1.5">
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         <RoomChip s={s} onClick={onRoom} />
+        {shiftEnded && <Badge tone="yuzu">班次结束 · 继续服务</Badge>}
       </div>
       <div className="mt-3 flex items-baseline justify-between">
         <span className={cn('num text-[26px] font-bold', over ? 'text-clay' : soon ? 'text-yuzu-deep' : 'text-pine')} data-testid={`clock-timer-${s.sessionNo}`}>
@@ -897,7 +906,7 @@ function FilteredTechs({
                 {label}
               </Button>
             );
-            const callButton = (
+            const callButton = !t.shiftEnded && (
               <Button
                 size="sm"
                 variant="secondary"
@@ -915,7 +924,9 @@ function FilteredTechs({
                 <div className="flex items-baseline gap-2">
                   <span className="num text-[20px] font-bold">{t.techNo}</span>
                   <span className="min-w-0 flex-1 truncate text-[15px] font-bold">{techName(t)}</span>
-                  <Badge tone={STATUS_TONE[status]}>{TECH_FILTER_LABELS[status]}</Badge>
+                  <Badge tone={STATUS_TONE[status]}>
+                    {t.shiftEnded ? (t.busy ? '班次结束 · 继续服务' : '下班') : t.retainedOnDuty && status === 'idle' ? '当班 · 手动下牌' : TECH_FILTER_LABELS[status]}
+                  </Badge>
                 </div>
                 <p className="mt-1 text-[12px] text-ink-3">
                   {[gradeLabel(t.grade), t.gender === 'female' ? '女' : '男', ...techExtras(t)].join(' · ')} · 今日 {t.todayClocks} 钟{t.position ? ` · 排第 ${t.position} 位` : ''}
@@ -984,7 +995,7 @@ function FilteredTechs({
                       {act('sign_out', `${t.techNo} 号已取消休假`, '取消休假', <Undo2 className="size-3.5" />)}
                     </>
                   )}
-                  {status === 'off' && (
+                  {status === 'off' && !t.shiftEnded && (
                     <>
                       {act('sign_in', `${t.techNo} 号上牌`, '上牌', <LogIn className="size-3.5" />, 'secondary')}
                       {act('leave', `${t.techNo} 号今天休假`, '休假', <CalendarOff className="size-3.5" />)}

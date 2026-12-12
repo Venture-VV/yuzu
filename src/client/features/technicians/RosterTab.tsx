@@ -20,21 +20,20 @@ import { TechnicianDialog } from './TechnicianDialog';
 /** 宽屏上排成表格的列：工号、名字、类型、等级、可做项目、组别、入职、状态、操作 */
 const COLUMNS = 'lg:grid lg:grid-cols-[56px_minmax(130px,1.1fr)_84px_64px_minmax(120px,1.4fr)_minmax(72px,0.7fr)_104px_minmax(132px,1fr)_72px] lg:items-center lg:gap-x-3';
 
-export function RosterTab({ view }: { view: TechnicianAdminView }) {
+export function RosterTab({ view, departed = false }: { view: TechnicianAdminView; departed?: boolean }) {
   const [text, setText] = useState('');
   const [kind, setKind] = useState<string | null>(null);
-  const [showInactive, setShowInactive] = useState(false);
   const [editing, setEditing] = useState<RosterTechnician | 'new' | null>(null);
   const [editingKinds, setEditingKinds] = useState(false);
   const query = normalizeQuery(text);
-  const all = view.technicians;
-  const inactive = all.filter((t) => !t.active).length;
-  const list = all.filter((t) => (showInactive || t.active) && (kind === null || t.kind === kind) && matchesTechnician(query, t));
+  const prefix = departed ? 'tech-departed' : 'tech-roster';
+  const all = view.technicians.filter((t) => t.active !== departed);
+  const list = all.filter((t) => (kind === null || t.kind === kind) && matchesTechnician(query, t));
   // 类型的选项：清单里的，加上名册里还在用的
   const kinds = [...new Set([...view.kinds, ...all.map((t) => t.kind).filter(Boolean)])];
 
   return (
-    <Card className="p-5" data-testid="tech-roster">
+    <Card className="p-5" data-testid={prefix}>
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative min-w-0 flex-1 basis-60">
           <Search className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-ink-3" aria-hidden />
@@ -42,14 +41,14 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
             value={text}
             onChange={(e) => setText(e.target.value)}
             placeholder="搜姓名、工号、花名，或拼音首字母"
-            aria-label="搜索技师"
+            aria-label={departed ? '搜索离职技师' : '搜索技师'}
             className="pl-10"
             maxLength={20}
             inputMode="search"
-            data-testid="tech-roster-search"
+            data-testid={`${prefix}-search`}
           />
         </div>
-        {view.canManage && (
+        {view.canManage && !departed && (
           <>
             <Button size="lg" variant="secondary" icon={<Tags className="size-4" />} onClick={() => setEditingKinds(true)} data-testid="tech-kinds-edit">
               类型清单
@@ -62,25 +61,17 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="按类型看">
         <KindChip on={kind === null} onClick={() => setKind(null)}>
-          全部 <span className="num">{all.filter((t) => showInactive || t.active).length}</span>
+          全部 <span className="num">{all.length}</span>
         </KindChip>
         {kinds.map((k) => (
           <KindChip key={k} on={kind === k} onClick={() => setKind(kind === k ? null : k)}>
-            {k} <span className="num">{all.filter((t) => (showInactive || t.active) && t.kind === k).length}</span>
+            {k} <span className="num">{all.filter((t) => t.kind === k).length}</span>
           </KindChip>
         ))}
-        {inactive > 0 && (
-          <button
-            type="button"
-            className="ml-auto h-9 px-2 text-[13px] font-semibold text-ink-3 underline-offset-2 hover:underline"
-            onClick={() => setShowInactive((v) => !v)}
-            data-testid="tech-roster-inactive"
-          >
-            {showInactive ? '不看' : '也看'}离职的 {inactive} 人
-          </button>
-        )}
       </div>
-      {all.length === 0 ? (
+      {all.length === 0 && departed ? (
+        <EmptyState art="leaf" title="暂无离职技师" description="在名册里将状态改为离职，原档案就会保留在这里。" />
+      ) : all.length === 0 ? (
         <EmptyState
           art="leaf"
           title="还没有技师"
@@ -96,7 +87,7 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
       ) : list.length === 0 ? (
         <EmptyState art="search" title="没有符合条件的技师" description="换个搜索词或类型试试。" />
       ) : (
-        <div className="mt-3 rounded-lg border border-line" data-testid="tech-roster-list">
+        <div className="mt-3 rounded-lg border border-line" data-testid={`${prefix}-list`}>
           <div className={cn('hidden border-b border-line bg-paper-2/60 px-3 py-2 text-[12.5px] font-semibold text-ink-3', COLUMNS)}>
             <span>工号</span>
             <span>名字 / 花名</span>
@@ -110,7 +101,7 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
           </div>
           <ul className="divide-y divide-line/70">
             {list.map((t) => (
-              <li key={t.id} className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5', COLUMNS, !t.active && 'bg-paper-2/50')} data-testid={`tech-roster-${t.techNo}`}>
+              <li key={t.id} className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5', COLUMNS, !t.active && 'bg-paper-2/50')} data-testid={`${prefix}-${t.techNo}`}>
                 <span className="num text-[18px] font-bold">{t.techNo}</span>
                 <span className="min-w-0 text-[15px] font-bold">
                   <span className="break-words">{t.name}</span>
@@ -142,8 +133,8 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
                 </span>
                 <span className="ml-auto lg:ml-0 lg:justify-self-end">
                   {view.canManage && (
-                    <Button size="sm" variant="ghost" onClick={() => setEditing(t)} data-testid={`tech-roster-edit-${t.techNo}`}>
-                      编辑
+                    <Button size="sm" variant={departed ? 'secondary' : 'ghost'} onClick={() => setEditing(t)} data-testid={`${prefix}-edit-${t.techNo}`}>
+                      {departed ? '复职' : '编辑'}
                     </Button>
                   )}
                 </span>
@@ -152,8 +143,8 @@ export function RosterTab({ view }: { view: TechnicianAdminView }) {
           </ul>
         </div>
       )}
-      <p className="mt-3 text-[12.5px] text-ink-3">工号保存后不变；离职的停用（不删除，历史明细照常显示）。规则与提成在「后台 → 技师」。</p>
-      <TechnicianDialog target={editing} categories={view.categories} kinds={view.kinds} onClose={() => setEditing(null)} />
+      <p className="mt-3 text-[12.5px] text-ink-3">{departed ? '复职时沿用原工号，可核对并调整个人信息、技师类型、等级和可做项目。' : '工号保存后不变。离职后可在「离职」查看原档案并办理复职。'}</p>
+      <TechnicianDialog target={editing} categories={view.categories} kinds={view.kinds} reinstating={departed} onClose={() => setEditing(null)} />
       <KindsDialog open={editingKinds} kinds={view.kinds} onClose={() => setEditingKinds(false)} />
     </Card>
   );

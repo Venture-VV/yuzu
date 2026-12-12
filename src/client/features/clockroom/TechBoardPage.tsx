@@ -7,6 +7,7 @@
 //     列与行按名字、技师编号做 key，数据更新时卡片不跳、不重复；
 //   · 字号跟着屏宽走（1920×1080 到 4K），全屏投屏只留看板、隐藏导航与操作按钮（Esc 退出）；不提供任何改钟的操作。
 
+import { useTechnicianUpdates } from '../technicians/useTechnicianUpdates';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Navigate, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -63,6 +64,7 @@ const minutesBetween = (from: string, now: number) => Math.max(0, Math.floor((no
 const durationText = (m: number) => (m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${m} 分`);
 
 export function TechBoardPage() {
+  useTechnicianUpdates();
   const can = useCan();
   const session = useSession();
   const qc = useQueryClient();

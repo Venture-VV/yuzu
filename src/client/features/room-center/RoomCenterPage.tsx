@@ -15,7 +15,19 @@ import { Link, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { History, LayoutGrid, Map as MapIcon, MoonStar, Settings2 } from 'lucide-react';
 import type { BookingDetail } from '@shared/bookings';
-import { matchesRoomSearch, ROOM_STATUSES, ROOM_STATUS_LABELS, type RoomCard, type RoomCategoryView, type RoomCenterBoard, type RoomStatus } from '@shared/room-center';
+import { ServiceCalls } from './ServiceCalls';
+import { useTechnicianUpdates } from '../technicians/useTechnicianUpdates';
+import {
+  EMPTY_ROOM_COUNTS,
+  ROOM_COUNT_KEY,
+  matchesRoomSearch,
+  ROOM_STATUSES,
+  ROOM_STATUS_LABELS,
+  type RoomCard,
+  type RoomCategoryView,
+  type RoomCenterBoard,
+  type RoomStatus,
+} from '@shared/room-center';
 import { ROOM_BOARD_LABELS, type RoomBoard } from '@shared/rooms';
 import { api } from '../../lib/api';
 import { useServerNow } from '../../lib/serverClock';
@@ -42,15 +54,36 @@ import { RegisterDialog } from './RegisterDialog';
 import { RoomPanel, primaryLabel } from './RoomPanel';
 import { CountChips, GroupHead, StatCards } from './status';
 
+// 包房终端和房态页共用详情、加钟与呼叫组件，按同一个房态模块延迟加载。
+export { RoomTerminalPage } from './RoomTerminalPage';
+
 /** 「总览」页签的键（房型页签是 c<编号>、没归类的是 other；地址里 tab=hotel、tab=party 指第一个客房、派对房房型） */
 const OVERVIEW = 'all';
+const WELLNESS = 'wellness';
+
+/** 已配置同名房型的门店沿用原分类。其他门店把技师服务房间集中在康美养生，不改变总览计数。 */
+function categoriesForDisplay(board: RoomCenterBoard) {
+  if (board.categories.some((c) => c.name === '康美养生')) return board.categories;
+  const counts = { ...EMPTY_ROOM_COUNTS };
+  for (const room of board.rooms)
+    if (room.kind === 'service') {
+      counts.total++;
+      counts[ROOM_COUNT_KEY[room.status]]++;
+    }
+  const wellness: RoomCategoryView = { id: null, key: WELLNESS, name: '康美养生', source: 'service', counts, hint: null };
+  return counts.total ? [wellness, ...board.categories] : board.categories;
+}
 /** 客房功能没开时平面图用的空看板（平面图只用它的房间） */
 const NO_HOTEL_ROOMS: Pick<RoomBoard, 'rooms'> = { rooms: [] };
 const STAY_RESUME: Record<string, StayAction> = { room_extend: 'extend', room_deposit: 'deposit', room_refund: 'refund', room_close: 'close' };
 
 export function RoomCenterPage() {
+  const can = useCan();
+  const receive = can('room.operate') || can('technician.dispatch') || can('dining.orderWater') || can('dining.orderFruit');
+  useTechnicianUpdates(receive);
   return (
     <>
+      {receive && <ServiceCalls />}
       <PageHeader title="房态中心" subtitle="按房型看每间房的状态：点卡片登记、开单、入住；卡片右上角看详情、做加钟、换房、退房、并房、维修与清洁完成" />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
         <RoomCenterBody />
@@ -147,7 +180,7 @@ function RoomCenterBody() {
   if (q.isPending) return <Skeleton className="m-4 h-64 md:m-7" />;
   if (q.isError && !q.data) return <LoadFailed title="房态没取回来" className="m-4 md:m-7" onRetry={() => void q.refetch()} retrying={q.isFetching} />;
   const board = q.data!;
-  const cats = board.categories;
+  const cats = categoriesForDisplay(board);
   const tabParam = params.get('tab');
   const wanted = tabParam === 'hotel' || tabParam === 'party' ? cats.find((c) => c.source === tabParam)?.key : tabParam;
   const tab = wanted && cats.some((c) => c.key === wanted) ? wanted : OVERVIEW;
@@ -515,7 +548,7 @@ function SearchRooms({ board, q, filter, grid, onClear }: { board: RoomCenterBoa
 
 /** 一个房型页签：卡片（按状态筛过的）；一间都没有、筛完没有的写明 */
 function CategoryRooms({ board, cat, filter, grid, onAll }: { board: RoomCenterBoard; cat: RoomCategoryView; filter: RoomStatus | null; grid: (list: RoomCard[]) => ReactNode; onAll: () => void }) {
-  const all = board.rooms.filter((r) => r.categoryKey === cat.key);
+  const all = board.rooms.filter((r) => (cat.key === WELLNESS ? r.kind === 'service' : r.categoryKey === cat.key));
   const list = filter ? all.filter((r) => r.status === filter) : all;
   if (all.length === 0) {
     return (

@@ -167,6 +167,7 @@ import { registerTablesV8115Routes } from './modules/tables-v8115';
 import { registerDishRoutes } from './modules/dishes';
 import { registerDishImportRoutes } from './modules/dishes-import';
 import { registerRoomCenterRoutes } from './modules/room-center';
+import { registerRoomServiceRoutes } from './modules/room-service';
 
 function originHost(origin: string): string | null {
   try {
@@ -474,6 +475,7 @@ export async function buildApp(sql: Sql, config: AppConfig): Promise<FastifyInst
   registerDishImportRoutes(app, deps);
   // 房态中心（8.1.15，docs/ROOM_CENTER_V8115.md）：按房型看全店房间的五种状态，服务房间的登记、换房、续钟、并房、退房
   registerRoomCenterRoutes(app, deps);
+  registerRoomServiceRoutes(app, deps);
   // 技师管理（8.1.15，docs/TECHNICIANS_V8115.md）：组别、班次与排班、休假；名册与钟房的接口在各自原来的模块里
   registerTechnicianAdminRoutes(app, deps);
   // 技师榜单（docs/TECH_RANKING.md）：名册 + 钟房状态的只读榜单、技师照片
