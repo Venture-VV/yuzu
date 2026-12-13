@@ -4,6 +4,7 @@
 //   · 权限单独授（technician.announce），排位员可以只有这一项；钟房的岗位照旧能进；
 //   · 钟房里原来的播报条下线；从老地址（/clockroom/announcer）来的跳到这里，顶上提示位置换了。
 
+import { useTechnicianUpdates } from '../technicians/useTechnicianUpdates';
 import { useMemo, useState } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -26,6 +27,7 @@ const ANNOUNCER_REFRESH_MS = 5_000;
 const STATE_TEXT = (t: BoardTechnician) => (t.busy?.status === 'serving' ? '上钟中' : t.busy?.status === 'waiting' ? '已派待上' : '空闲待钟');
 
 export function AnnouncerPage() {
+  useTechnicianUpdates();
   const can = useCan();
   const session = useSession();
   const qc = useQueryClient();
@@ -48,7 +50,7 @@ export function AnnouncerPage() {
   const queue = useMemo(
     () =>
       (d?.technicians ?? [])
-        .filter((t) => t.position !== null || t.busy)
+        .filter((t) => !t.shiftEnded && (t.position !== null || t.busy))
         .sort((a, b) => (a.busy?.status === 'waiting' ? 0 : 1) - (b.busy?.status === 'waiting' ? 0 : 1) || (a.position ?? 999) - (b.position ?? 999)),
     [d],
   );

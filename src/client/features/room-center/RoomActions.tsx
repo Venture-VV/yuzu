@@ -2,6 +2,7 @@
 // 续钟要挂账，与前台同一套「结果待确认」；换房、退房、并房、维修、恢复、标待清 8.1.16 起也带操作编号（queries.ts 的 useRoomAction）：
 // 结果不确定时这间房上同一类的动作锁住，对话框里查回、按原内容重新提交或确认作废。
 
+import { useClockUndo } from './useClockUndo';
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
@@ -51,6 +52,7 @@ export function RoomActionStatus({ action, room, onResolved }: { action: ReturnT
 
 /** 加钟：再选一个项目（店主 2026-11-23，PC27）——时长、价格照价目表，不选钟数；原技师接着做，挂到这位客人的手牌账单上，计时跟着往后延 */
 export function ExtendRoomDialog({ room, session: s, onClose, onDone }: { room: RoomCard; session: RoomSessionView; onClose: () => void; onDone: (board: RoomCenterBoard | null) => void }) {
+  const delay = useClockUndo();
   const me = useSession();
   const catalog = useCatalog();
   const clock = useQuery({ queryKey: clockroomKey, queryFn: () => api.get<ClockroomBoard>('/api/clockroom') });
@@ -89,6 +91,7 @@ export function ExtendRoomDialog({ room, session: s, onClose, onDone }: { room: 
       body: {
         clientKey: key,
         sessionId: s.id,
+        expectedSession: { clocks: s.clocks, minutes: s.minutes },
         itemId: item.id,
         ...(byGrade ? {} : { tier: chosenTier }),
         quantity: 1,
@@ -116,9 +119,15 @@ export function ExtendRoomDialog({ room, session: s, onClose, onDone }: { room: 
           <Button variant="ghost" onClick={onClose} disabled={op.busy}>
             取消
           </Button>
-          <Button variant="primary" size="lg" disabled={!!problem || op.locked} loading={op.busy} onClick={() => void submit()} data-testid="rc-extend-submit">
-            加钟
-          </Button>
+          {delay.seconds ? (
+            <Button variant="accent" size="lg" onClick={delay.undo} data-testid="undo-extend">
+              撤销加钟（{delay.seconds} 秒）
+            </Button>
+          ) : (
+            <Button variant="primary" size="lg" disabled={!!problem || op.locked} loading={op.busy} onClick={() => delay.defer(() => void submit())} data-testid="rc-extend-submit">
+              加钟
+            </Button>
+          )}
         </>
       }
     >
@@ -130,7 +139,7 @@ export function ExtendRoomDialog({ room, session: s, onClose, onDone }: { room: 
       ) : !catalog.data || !clock.data ? (
         <Skeleton className="h-48" />
       ) : (
-        <div className="space-y-4" data-testid="rc-extend">
+        <div className="space-y-4" data-testid="rc-extend" inert={!!delay.seconds || op.busy}>
           <Field label="项目">
             <ItemPicker
               items={items}

@@ -22,6 +22,7 @@ import {
   type TechShift,
 } from '@shared/technician-admin';
 import { api, errorMessage } from '../../lib/api';
+import { ShiftEndRule } from './ShiftEndRule';
 import { useResetOnOpen } from '../../lib/useResetOnOpen';
 import { cn, formatDateTime } from '../../lib/utils';
 import { EmptyState } from '../../components/EmptyState';
@@ -49,6 +50,7 @@ export function ShiftsTab({ view }: { view: TechnicianAdminView }) {
   const shifts = view.shifts;
   return (
     <div className="space-y-4" data-testid="tech-shifts">
+      <ShiftEndRule />
       <Card className="p-5">
         <SectionTitle
           aside={

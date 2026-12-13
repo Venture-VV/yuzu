@@ -23,7 +23,6 @@ import {
   type ClockroomBoard,
   type ClockroomRules,
   type PendingLine,
-  type TechState,
 } from '@shared/clockroom';
 import { ISO_DATE } from '@shared/business-date';
 import type { ClockSpace } from '@shared/floormap';
@@ -38,72 +37,21 @@ import { assertCanFix, assertOpen, businessDate, hashRequest, loadFrontdeskRules
 import { loadPricedItems } from './pricing';
 import { loadTechnicianKinds, loadTechnicianRules, loadTechnicians } from './technicians';
 import { announcerClaim, recentCalls, recordCall, setAnnouncer, spokenRoom } from './clock-calls';
-import { approvedLeavesOn, groupNames, scheduleOn, type ApprovedLeave } from './technician-day';
+import { groupNames, scheduleOn } from './technician-day';
+import { lockQueue, logEvent, offStatus, statusMap, type Status, writeStatus } from './clockroom-status';
+import { closeEndedShift, registerShiftEndRule } from './technician-shift-end';
 import { assertTechnicianNotBooked } from './booking-guard';
 import { locateSession, locateSessionEnd, locateSignIn, locateSignOut } from './locations';
 import { ctxOf } from '../lib/context';
 import { settingRow } from '../lib/store-settings';
-import { currentStoreId, DEFAULT_STORE_ID } from '../lib/store-context';
+import { currentStoreId } from '../lib/store-context';
 import { assertSpaceNotInMaintenance } from './room-state';
+
+export { lockQueue } from './clockroom-status';
 
 export async function loadClockroomRules(db: Db): Promise<ClockroomRules> {
   const row = await settingRow<Partial<ClockroomRules>>(db, 'clockroom_rules');
   return { ...DEFAULT_CLOCKROOM_RULES, ...row?.value };
-}
-
-/** 改排位、派钟、上下钟都先拿这把锁：轮钟队列是全店共用的，按先后串行 */
-// 轮牌按门店各一条队列（8.0.22）：本店照旧用原来的键
-export const lockQueue = (tx: Tx) => tx`SELECT pg_advisory_xact_lock(hashtext(${currentStoreId() === DEFAULT_STORE_ID ? 'technician_queue' : `technician_queue:${currentStoreId()}`}))`;
-
-interface Status {
-  state: TechState;
-  queueKey: Date | null;
-  rejectStreak: number;
-  /** 今天在已批准的休假里（8.1.15）：state 一定是 leave */
-  approvedLeave?: ApprovedLeave;
-}
-
-/** 当天记下的上牌状态（不看休假单）；换了营业日没有重新上牌的按「未上牌」 */
-async function recordedStatusMap(db: Db, today: string): Promise<Map<number, Status>> {
-  const rows = await db<{ technicianId: number; businessDate: string; state: TechState; queueKey: string; rejectStreak: number }[]>`
-    SELECT technician_id, business_date::text AS business_date, state, queue_key, reject_streak FROM technician_status`;
-  return new Map(
-    rows.map((r) => [
-      r.technicianId,
-      r.businessDate === today ? { state: r.state, queueKey: new Date(r.queueKey), rejectStreak: r.rejectStreak } : { state: 'off' as const, queueKey: null, rejectStreak: 0 },
-    ]),
-  );
-}
-
-/**
- * 今天的上牌状态。已批准的休假含今天的（8.1.15，技师管理的休假单），不管当天记的是什么都按休假：
- * 不进排位、不能派钟、「全部上牌」跳过；排位、派钟、看板都走这里，所以休假从今天开始的不用谁去点
- */
-async function statusMap(db: Db, today: string): Promise<Map<number, Status>> {
-  const map = await recordedStatusMap(db, today);
-  for (const leave of await approvedLeavesOn(db, today)) {
-    map.set(leave.technicianId, { ...(map.get(leave.technicianId) ?? offStatus), state: 'leave', approvedLeave: leave });
-  }
-  return map;
-}
-
-const offStatus: Status = { state: 'off', queueKey: null, rejectStreak: 0 };
-
-async function writeStatus(tx: Tx, technicianId: number, today: string, s: Status, staffId: number, at: Date) {
-  await tx`
-    INSERT INTO technician_status (technician_id, business_date, state, queue_key, reject_streak, updated_at, updated_by)
-    VALUES (${technicianId}, ${today}, ${s.state}, ${s.queueKey ?? at}, ${s.rejectStreak}, ${at}, ${staffId})
-    ON CONFLICT (technician_id) DO UPDATE SET business_date = EXCLUDED.business_date, state = EXCLUDED.state, queue_key = EXCLUDED.queue_key,
-      reject_streak = EXCLUDED.reject_streak, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by`;
-}
-
-async function logEvent(
-  tx: Tx,
-  e: { technicianId: number | null; sessionId?: number | null; kind: ClockEventKind; detail?: Record<string, unknown>; staffId: number; businessDate: string; at: Date },
-) {
-  await tx`
-    INSERT INTO technician_events (technician_id, session_id, kind, detail, business_date, staff_id, created_at)
-    VALUES (${e.technicianId}, ${e.sessionId ?? null}, ${e.kind}, ${tx.json((e.detail ?? {}) as never)}, ${e.businessDate}, ${e.staffId}, ${e.at})`;
 }
 
 /** 在钟上或已派了钟（客人还在店）的钟单：技师编号 → 钟单 */
@@ -118,7 +66,7 @@ async function activeSessions(db: Db) {
 /** 在岗技师按排位排好：queue_key 越早越靠前，同一时刻按技师编号 */
 function queueOrder(statuses: Map<number, Status>) {
   return [...statuses]
-    .filter(([, s]) => s.state === 'on' && s.queueKey)
+    .filter(([, s]) => s.state === 'on' && !s.ended && s.queueKey)
     .sort(([a, x], [b, y]) => x.queueKey!.getTime() - y.queueKey!.getTime() || a - b)
     .map(([id]) => id);
 }
@@ -130,6 +78,8 @@ export interface SessionPostOptions {
   extendId?: number;
   /** 加钟时另选一个项目（房态中心加钟＝再选一个项目，店主 2026-11-23，PC27）：项目可以与钟单的不同，计划时长按新项目的时长累加 */
   extendAnyItem?: boolean;
+  /** 包房倒计时期间可能换房或已由别的终端加钟，锁住钟单后再次核对。 */
+  expectedSession?: { spaceId: number; clocks?: number; minutes?: number };
   /**
    * 钟房派钟：立即上钟；轮钟不派给第一位时的原因；服务的房间（v0.7.16，可不选）；
    * 预约到店派钟（8.0.8，A04）记预约编号；assign 为给前台已点、交给钟房派钟的明细补派（8.0.8，A01：不另挂一笔）；
@@ -242,9 +192,13 @@ export async function attachSessions(
   const ids: number[] = [];
 
   if (options.extendId !== undefined) {
-    const [s] = await tx<{ id: number; sessionNo: string; technicianId: number; visitId: number; itemId: number; status: string }[]>`
-      SELECT id, session_no, technician_id, visit_id, item_id, status FROM technician_sessions WHERE id = ${options.extendId} FOR UPDATE`;
+    const [s] = await tx<{ id: number; sessionNo: string; technicianId: number; visitId: number; itemId: number; status: string; spaceId: number | null; clocks: number; minutes: number }[]>`
+      SELECT id, session_no, technician_id, visit_id, item_id, status, space_id, clocks, minutes FROM technician_sessions WHERE id = ${options.extendId} FOR UPDATE`;
     if (!s) throw notFound('钟单不存在');
+    const expected = options.expectedSession;
+    if (expected && (s.spaceId !== expected.spaceId || (expected.clocks !== undefined && s.clocks !== expected.clocks) || (expected.minutes !== undefined && s.minutes !== expected.minutes))) {
+      throw conflict('SESSION_CHANGED', '房间或钟单已变更，请核对后再加钟');
+    }
     for (const l of args.lines) {
       if (s.status !== 'serving') throw conflict('SESSION_NOT_SERVING', `钟单 ${s.sessionNo} 不在上钟中，不能加钟`);
       if (s.visitId !== args.visitId || s.technicianId !== l.technicianId || (!options.extendAnyItem && s.itemId !== l.itemId)) {
@@ -270,7 +224,7 @@ export async function attachSessions(
     return ids;
   }
 
-  const statuses = await statusMap(tx, today);
+  const statuses = await statusMap(tx, today, deps.config.timezone, at);
   const active = await activeSessions(tx);
   const busyIds = new Set(active.map((s) => s.technicianId));
   const techs = await loadTechnicians(tx);
@@ -305,6 +259,7 @@ export async function attachSessions(
     // 停牌、休假（8.0.8，B01）：前台挂账选技师、钟房派钟都不能选
     if (t.suspendedAt) throw unprocessable('TECHNICIAN_SUSPENDED', `${t.techNo} 号 ${t.name}停牌中（${t.suspendedReason ?? ''}），复牌后才能派钟`);
     if (status.state === 'leave') throw unprocessable('TECHNICIAN_ON_LEAVE', `${t.techNo} 号 ${t.name}今天休假，请换一位技师`);
+    if (status.ended) throw unprocessable('TECHNICIAN_SHIFT_ENDED', `${t.techNo} 号 ${t.name}班次已结束，请换一位技师`);
     // 叫号时念的排位号（8.1.15）：派钟之前在轮钟队列里排第几
     const calledPosition = status.state === 'on' ? queueOrder(statuses).indexOf(t.id) + 1 : null;
     let start = false;
@@ -491,8 +446,9 @@ export async function syncSessionAfterVoid(tx: Tx, deps: Deps, sessionId: number
   await logEvent(tx, { technicianId: s.technicianId, sessionId: s.id, kind: rejected ? 'reject' : 'cancel', detail: { reason }, staffId: actor.id, businessDate: today, at });
 
   const rules = await loadClockroomRules(tx);
-  const status = (await statusMap(tx, today)).get(s.technicianId) ?? offStatus;
-  if (status.state !== 'off') {
+  const status = (await statusMap(tx, today, deps.config.timezone, at)).get(s.technicianId) ?? offStatus;
+  const result = await closeEndedShift(tx, s.technicianId, status, today, at, true);
+  if (!result && status.state !== 'off') {
     let next = { ...status };
     if (rules.rejectKeepsPlace && s.queueKeyBefore) next.queueKey = new Date(s.queueKeyBefore);
     if (rejected) {
@@ -506,7 +462,7 @@ export async function syncSessionAfterVoid(tx: Tx, deps: Deps, sessionId: number
   }
   // 实时位置（v0.7.17）：上了钟被退钟，技师回休息区（没设的离开那间房）；没上钟的取消不动。
   // 业务行（钟单、技师状态）都锁好、写好之后最后记，之后不再等别的业务锁
-  if (rejected) await locateSessionEnd(tx, [{ id: s.id, technicianId: s.technicianId, spaceId: s.spaceId }], { at, staffId: actor.id });
+  if (rejected || result === 'off') await locateSessionEnd(tx, [{ id: s.id, technicianId: s.technicianId, spaceId: s.spaceId, signedOut: result === 'off' }], { at, staffId: actor.id });
 }
 
 // ───────────────────────── 上钟、下钟、退钟 / 取消 ─────────────────────────
@@ -527,8 +483,8 @@ async function closeStale(tx: Tx, deps: Deps, technicianId: number, actor: Actor
 export async function startSession(deps: Deps, id: number, ctx: OpContext) {
   await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
-    const at = ctx.at ?? new Date();
     await lockQueue(tx);
+    const at = ctx.at ?? new Date();
     const s = await lockSession(tx, id);
     if (!s) throw notFound('钟单不存在');
     if (s.status !== 'waiting') throw conflict('SESSION_NOT_WAITING', `钟单 ${s.sessionNo} 已${s.status === 'serving' ? '上钟' : '结束'}，请刷新`);
@@ -568,24 +524,31 @@ async function finishLocked(tx: Tx, deps: Deps, s: SessionRow, actor: Actor, at:
     at,
   });
   const rules = await loadClockroomRules(tx);
-  const status = (await statusMap(tx, today)).get(s.technicianId) ?? offStatus;
-  if (status.state !== 'off') {
+  const status = (await statusMap(tx, today, deps.config.timezone, at)).get(s.technicianId) ?? offStatus;
+  const result = await closeEndedShift(tx, s.technicianId, status, today, at, true);
+  if (!result && status.state !== 'off') {
     const toEnd = s.callType === 'rotation' && rules.afterRotation === 'finish';
     await writeStatus(tx, s.technicianId, today, { ...status, queueKey: toEnd ? at : status.queueKey, rejectStreak: 0 }, actor.id, at);
   }
   // 实时位置（v0.7.17）：在钟上的下钟，技师回休息区（没设的离开那间房）；还没上钟的（结账时一起收尾）不动。
   // 业务行（钟单、技师状态）都锁好、写好之后最后记，之后不再等别的业务锁
-  if (locate && s.status === 'serving') await locateSessionEnd(tx, [{ id: s.id, technicianId: s.technicianId, spaceId: s.spaceId }], { at, staffId: actor.id });
+  if (locate && s.status === 'serving') await locateSessionEnd(tx, [{ id: s.id, technicianId: s.technicianId, spaceId: s.spaceId, signedOut: result === 'off' }], { at, staffId: actor.id });
+  return result;
 }
 
-export async function finishSession(deps: Deps, id: number, ctx: OpContext) {
+const RoomFinish = z.object({ spaceId: z.number().int().positive(), clocks: z.number().int().positive(), minutes: z.number().int().positive() });
+
+export async function finishSession(deps: Deps, id: number, ctx: OpContext, expected?: z.infer<typeof RoomFinish>) {
   await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
-    const at = ctx.at ?? new Date();
     await lockQueue(tx);
+    const at = ctx.at ?? new Date();
     const s = await lockSession(tx, id);
     if (!s) throw notFound('钟单不存在');
     if (s.status !== 'serving') throw conflict('SESSION_NOT_SERVING', `钟单 ${s.sessionNo} 不在上钟中，请刷新`);
+    if (expected && (s.spaceId !== expected.spaceId || s.clocks !== expected.clocks || s.minutes !== expected.minutes)) {
+      throw conflict('SESSION_CHANGED', '房间或钟单已变更，请核对后再下钟');
+    }
     await finishLocked(tx, deps, s, ctx.actor, at);
   });
   return clockroomBoard(deps.sql, deps);
@@ -605,7 +568,13 @@ export async function openSessionsOf(db: Db, visitIds: number[]) {
  * 还没上钟的按已做完记（明细已经结进账单；客人没做的应在结账前取消派钟，结账核对里会列出来提醒）。
  * 客人离店后不再占着技师，反结账重开账单也不会再冒出来。没有钟单时不拿技师队列锁，平时结账不受影响。
  */
-export async function settleSessionsAtCheckout(tx: Tx, deps: Deps, visitIds: number[], actor: Actor, at: Date): Promise<{ id: number; technicianId: number; spaceId: number | null }[]> {
+export async function settleSessionsAtCheckout(
+  tx: Tx,
+  deps: Deps,
+  visitIds: number[],
+  actor: Actor,
+  at: Date,
+): Promise<{ id: number; technicianId: number; spaceId: number | null; signedOut: boolean }[]> {
   const [any] = await tx<{ id: number }[]>`SELECT id FROM technician_sessions WHERE visit_id IN ${tx(visitIds)} AND status IN ('waiting', 'serving') LIMIT 1`;
   if (!any) return [];
   await lockQueue(tx);
@@ -613,8 +582,12 @@ export async function settleSessionsAtCheckout(tx: Tx, deps: Deps, visitIds: num
     SELECT id, session_no, technician_id, visit_id, item_id, call_type, clocks, minutes, status, queue_key_before, started_at, space_id, booking_id
     FROM technician_sessions WHERE visit_id IN ${tx(visitIds)} AND status IN ('waiting', 'serving') ORDER BY id FOR UPDATE`;
   // 实时位置在结账最后一起记（先客人离店、再技师回休息区，按固定顺序锁当前位置）：这里只返回在钟上的
-  for (const r of rows) await finishLocked(tx, deps, r, actor, at, r.status === 'waiting' ? '结账时还没上钟，按已做完记' : '结账离店', false);
-  return rows.filter((r) => r.status === 'serving').map((r) => ({ id: r.id, technicianId: r.technicianId, spaceId: r.spaceId }));
+  const ended = new Map<number, { id: number; technicianId: number; spaceId: number | null; signedOut: boolean }>();
+  for (const r of rows) {
+    const result = await finishLocked(tx, deps, r, actor, at, r.status === 'waiting' ? '结账时还没上钟，按已做完记' : '结账离店', false);
+    if (r.status === 'serving' || result === 'off') ended.set(r.technicianId, { id: r.id, technicianId: r.technicianId, spaceId: r.spaceId, signedOut: result === 'off' });
+  }
+  return [...ended.values()];
 }
 
 export const VoidSessionInput = z.object({
@@ -1005,8 +978,8 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
   if (keyed && !clientKey) throw badRequest('缺少有效的操作编号，请刷新页面后重试');
   const apply = async (tx: Tx) => {
     await setTxTimeouts(tx);
-    const at = ctx.at ?? new Date();
     await lockQueue(tx);
+    const at = ctx.at ?? new Date();
     const [t] = await tx<{ id: number; techNo: string; name: string; active: boolean; suspendedAt: string | null; suspendedReason: string | null }[]>`
       SELECT id, tech_no, name, active, suspended_at, suspended_reason FROM technicians WHERE id = ${technicianId} AND store_id = ${currentStoreId()}
       ${action === 'suspend' || action === 'resume' ? tx`FOR UPDATE` : tx``}`;
@@ -1015,7 +988,10 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
     const label = `${t.techNo} 号 ${t.name}`;
     const today = await businessDate(tx, deps, at);
     const rules = await loadClockroomRules(tx);
-    const s = (await statusMap(tx, today)).get(t.id) ?? offStatus;
+    const s = (await statusMap(tx, today, deps.config.timezone, at)).get(t.id) ?? offStatus;
+    if (s.ended && (action === 'sign_in' || action === 'back' || action === 'to_end')) {
+      throw unprocessable('TECHNICIAN_SHIFT_ENDED', `${label}班次已结束，请等待下一班次或调整排班`);
+    }
     const inStore = s.state === 'on' || s.state === 'rest';
     const assertIdle = async (what: string) => {
       const [busy] = await tx<{ sessionNo: string; status: string }[]>`
@@ -1037,12 +1013,18 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
       case 'sign_in':
         if (s.state === 'on') return;
         // 当天休息后再上牌也按回牌处理；休假的上牌即取消休假
-        next = { state: 'on', queueKey: s.state === 'rest' && !rules.backToEnd ? s.queueKey : at, rejectStreak: s.rejectStreak };
+        next = {
+          dutyDate: s.dutyDate,
+          shiftResult: s.state === 'rest' ? s.shiftResult : null,
+          state: 'on',
+          queueKey: s.state === 'rest' && !rules.backToEnd ? s.queueKey : at,
+          rejectStreak: s.rejectStreak,
+        };
         if (s.state === 'leave') detail = { ...detail, from: 'leave' };
         break;
       case 'back':
         if (s.state !== 'rest') throw conflict('NOT_RESTING', `${label}不在休息`);
-        next = { state: 'on', queueKey: rules.backToEnd ? at : s.queueKey, rejectStreak: s.rejectStreak };
+        next = { ...s, state: 'on', queueKey: rules.backToEnd ? at : s.queueKey, rejectStreak: s.rejectStreak };
         break;
       case 'rest':
         if (s.state !== 'on') throw conflict('NOT_ON', `${label}不在岗`);
@@ -1052,7 +1034,7 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
         if (s.state === 'off') return;
         // 休假的点「取消休假」也走这里：回到未上牌
         if (s.state === 'leave') detail = { ...detail, from: 'leave' };
-        next = { ...s, state: 'off' };
+        next = { ...s, state: 'off', shiftResult: null };
         break;
       case 'to_end':
         if (s.state !== 'on') throw conflict('NOT_ON', `${label}不在岗`);
@@ -1061,14 +1043,14 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
       case 'leave':
         if (s.state === 'leave') return;
         await assertIdle('设休假');
-        next = { ...s, state: 'leave', queueKey: s.queueKey ?? at };
+        next = { ...s, state: 'leave', shiftResult: null, queueKey: s.queueKey ?? at };
         break;
       case 'suspend':
         if (t.suspendedAt) return;
         await assertIdle('停牌');
         await tx`UPDATE technicians SET suspended_at = ${at}, suspended_reason = ${reason!}, suspended_by = ${ctx.actor.id}, updated_at = ${at} WHERE id = ${t.id}`;
         // 停牌的不在队列里：在岗、休息、休假的都回到未上牌
-        next = s.state === 'off' ? null : { ...s, state: 'off' };
+        next = s.state === 'off' ? null : { ...s, state: 'off', shiftResult: null };
         break;
       case 'resume':
         if (!t.suspendedAt) return;
@@ -1100,18 +1082,18 @@ export async function changeState(deps: Deps, technicianId: number, raw: unknown
 export async function signInAll(deps: Deps, ctx: OpContext) {
   await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
-    const at = ctx.at ?? new Date();
     await lockQueue(tx);
+    const at = ctx.at ?? new Date();
     const today = await businessDate(tx, deps, at);
-    const statuses = await statusMap(tx, today);
+    const statuses = await statusMap(tx, today, deps.config.timezone, at);
     // 8.1.15：排班表上今天排休的跳过（要上可以单独点上牌）
     const schedule = await scheduleOn(tx, today);
     let i = 0;
     const signed: number[] = [];
     for (const t of (await loadTechnicians(tx)).values()) {
-      if (!t.active || t.suspendedAt || (statuses.get(t.id)?.state ?? 'off') !== 'off' || schedule.get(t.id)?.rest) continue;
+      if (!t.active || t.suspendedAt || statuses.get(t.id)?.ended || (statuses.get(t.id)?.state ?? 'off') !== 'off' || schedule.get(t.id)?.rest) continue;
       const key = new Date(at.getTime() + i++);
-      await writeStatus(tx, t.id, today, { state: 'on', queueKey: key, rejectStreak: 0 }, ctx.actor.id, at);
+      await writeStatus(tx, t.id, today, { state: 'on', queueKey: key, rejectStreak: 0, dutyDate: statuses.get(t.id)?.dutyDate }, ctx.actor.id, at);
       await logEvent(tx, { technicianId: t.id, kind: 'sign_in', detail: { all: true }, staffId: ctx.actor.id, businessDate: today, at });
       signed.push(t.id);
     }
@@ -1129,7 +1111,7 @@ export async function signInAll(deps: Deps, ctx: OpContext) {
  */
 export async function syncLeaveToday(tx: Tx, deps: Deps, t: { id: number; label: string }, mode: 'on' | 'off', leaveId: number, ctx: OpContext, at: Date) {
   const today = await businessDate(tx, deps, at);
-  const s = (await recordedStatusMap(tx, today)).get(t.id) ?? offStatus;
+  const s = (await statusMap(tx, today, deps.config.timezone, at, false)).get(t.id) ?? offStatus;
   if (mode === 'off') {
     if (s.state === 'leave') await writeStatus(tx, t.id, today, { ...s, state: 'off' }, ctx.actor.id, at);
     await logEvent(tx, { technicianId: t.id, kind: 'sign_out', detail: { from: 'leave', reason: `休假单 ${leaveId} 销假` }, staffId: ctx.actor.id, businessDate: today, at });
@@ -1159,13 +1141,14 @@ async function callTechnician(deps: Deps, raw: unknown, ctx: OpContext) {
   const { technicianId, sessionId } = parse(CallInput, raw);
   await deps.sql.begin(async (tx) => {
     await setTxTimeouts(tx);
+    await lockQueue(tx);
     const at = ctx.at ?? new Date();
     const t = (await loadTechnicians(tx, [technicianId])).get(technicianId);
     if (!t || !t.active) throw notFound('技师不存在或已停用');
     const today = await businessDate(tx, deps, at);
-    const statuses = await statusMap(tx, today);
+    const statuses = await statusMap(tx, today, deps.config.timezone, at);
     const s = statuses.get(t.id) ?? offStatus;
-    const why = t.suspendedAt ? '停牌中' : s.state === 'leave' ? '今天休假' : s.state === 'off' ? '今天还没上牌' : null;
+    const why = s.ended ? '班次已结束' : t.suspendedAt ? '停牌中' : s.state === 'leave' ? '今天休假' : s.state === 'off' ? '今天还没上牌' : null;
     if (why) throw unprocessable('TECHNICIAN_NOT_ON', `${t.techNo} 号 ${t.name}${why}，不能叫号`);
     const [session] = await tx<{ id: number; code: string | null; displayName: string | null }[]>`
       SELECT s.id, sp.code, sp.display_name FROM technician_sessions s JOIN visits v ON v.id = s.visit_id LEFT JOIN spaces sp ON sp.id = s.space_id
@@ -1194,7 +1177,7 @@ export async function clockroomBoard(db: Db, deps: Deps): Promise<ClockroomBoard
   const today = await businessDate(db, deps, at);
   const rules = await loadClockroomRules(db);
   const techRules = await loadTechnicianRules(db);
-  const statuses = await statusMap(db, today);
+  const statuses = await statusMap(db, today, deps.config.timezone, at);
   const order = queueOrder(statuses);
   const techs = await loadTechnicians(db);
   const sessions = await db<
@@ -1237,15 +1220,17 @@ export async function clockroomBoard(db: Db, deps: Deps): Promise<ClockroomBoard
       const leave = st.approvedLeave;
       return {
         ...t,
-        state: st.state,
-        position: st.state === 'on' ? order.indexOf(t.id) + 1 : null,
+        state: st.ended && !first ? 'off' : st.state,
+        shiftEnded: !!st.ended,
+        retainedOnDuty: st.shiftResult === 'retained' && st.state === 'on',
+        position: st.state === 'on' && !st.ended ? order.indexOf(t.id) + 1 : null,
         busy: first ? { sessionId: first.id, status: first.status } : null,
         waiting: mine.filter((s) => s.status === 'waiting').length,
         todayClocks: todayOf(t.id),
         rejectStreak: st.rejectStreak,
         groupName: t.groupId === null ? null : (groups.get(t.groupId) ?? null),
-        shiftToday: day?.shift ?? null,
-        restToday: day?.rest ?? false,
+        shiftToday: st.dutyShift ?? day?.shift ?? null,
+        restToday: st.dutyShift ? false : (day?.rest ?? false),
         approvedLeave: leave ? { id: leave.id, fromDate: leave.fromDate, toDate: leave.toDate, leaveType: leave.leaveType } : null,
       };
     });
@@ -1271,7 +1256,7 @@ export async function clockroomBoard(db: Db, deps: Deps): Promise<ClockroomBoard
     },
     kinds: await loadTechnicianKinds(db),
     categories: categories.map((c) => c.category),
-    calls: await recentCalls(db, at),
+    calls: (await recentCalls(db, at)).filter((c) => !statuses.get(c.technicianId)?.ended),
     announcer: await announcerClaim(db),
   };
 }
@@ -1316,7 +1301,7 @@ export async function clockEvents(db: Db, date: string): Promise<ClockEvent[]> {
     id: r.id,
     at: new Date(r.createdAt).toISOString(),
     kind: r.kind,
-    techNo: r.techNo,
+    techNo: r.detail?.auto === 'shift_end' ? String(r.detail.techNo) : r.techNo,
     techName: r.techName,
     sessionNo: r.sessionNo,
     staffName: r.staffName,
@@ -1384,6 +1369,7 @@ export async function extensionLine(db: Db, sessionId: number, quantity: number,
 
 export function registerClockroomRoutes(app: FastifyInstance, deps: Deps) {
   const { sql } = deps;
+  registerShiftEndRule(app, deps);
   // 派钟、加钟要挂账：与前台挂账同一个入口（价格、技师、幂等的核对都在那里）
   const post = async () => (await import('./frontdesk/bills')).postCharges;
 
@@ -1412,7 +1398,9 @@ export function registerClockroomRoutes(app: FastifyInstance, deps: Deps) {
   app.post('/api/clockroom/sessions/:id/space', { preHandler: guard('technician.dispatch') }, async (req) => setSessionSpace(deps, parse(idParam, req.params).id, req.body, ctxOf(req)));
 
   app.post('/api/clockroom/sessions/:id/start', { preHandler: guard('technician.dispatch') }, async (req) => startSession(deps, parse(idParam, req.params).id, ctxOf(req)));
-  app.post('/api/clockroom/sessions/:id/finish', { preHandler: guard('technician.dispatch') }, async (req) => finishSession(deps, parse(idParam, req.params).id, ctxOf(req)));
+  app.post('/api/clockroom/sessions/:id/finish', { preHandler: guard('technician.dispatch') }, async (req) =>
+    finishSession(deps, parse(idParam, req.params).id, ctxOf(req), req.body && typeof req.body === 'object' && 'spaceId' in req.body ? parse(RoomFinish, req.body) : undefined),
+  );
   app.post('/api/clockroom/sessions/:id/void', { preHandler: guard('technician.dispatch', 'frontdesk.operate') }, async (req) =>
     voidSession(deps, parse(idParam, req.params).id, req.body, ctxOf(req)),
   );

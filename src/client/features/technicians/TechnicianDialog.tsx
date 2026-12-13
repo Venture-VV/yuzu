@@ -22,6 +22,7 @@ export function TechnicianDialog({
   target,
   categories,
   kinds,
+  reinstating = false,
   onClose,
 }: {
   target: EditableTechnician | 'new' | null;
@@ -29,6 +30,8 @@ export function TechnicianDialog({
   categories: string[];
   /** 技师类型的清单 */
   kinds: string[];
+  /** 离职档案预填原岗位，确认后一起改回在职。 */
+  reinstating?: boolean;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -61,7 +64,7 @@ export function TechnicianDialog({
     setSkills(existing?.skills ?? []);
     setHiredOn(existing?.hiredOn ?? '');
     setNote(existing?.note ?? '');
-    setActive(existing?.active ?? true);
+    setActive(reinstating || (existing?.active ?? true));
     setSortOrder(String(existing?.sortOrder ?? 0));
     setError(null);
   }
@@ -78,10 +81,10 @@ export function TechnicianDialog({
     try {
       const next = isNew
         ? await api.post<TechnicianAdmin>('/api/admin/technicians', { ...body, techNo: techNo.trim() })
-        : await api.put<TechnicianAdmin>(`/api/admin/technicians/${existing!.id}`, body);
+        : await api.put<TechnicianAdmin>(`/api/admin/technicians/${existing!.id}`, reinstating ? { ...body, active: true, expectedLeftOn: existing!.leftOn } : body);
       qc.setQueryData(['admin', 'technicians'], next);
       refresh();
-      toast({ tone: 'success', title: isNew ? `已添加技师 ${techNo.trim()} 号 ${name.trim()}` : '已保存' });
+      toast({ tone: 'success', title: isNew ? `已添加技师 ${techNo.trim()} 号 ${name.trim()}` : reinstating ? `${techNo} 号已复职，已加入技师名册` : '已保存' });
       onClose();
     } catch (e) {
       setError(errorMessage(e));
@@ -94,13 +97,15 @@ export function TechnicianDialog({
     <Dialog
       open={!!target}
       onClose={onClose}
-      title={isNew ? '新建技师' : `编辑技师 · ${existing?.techNo} 号`}
+      title={isNew ? '新建技师' : `${reinstating ? '技师复职' : '编辑技师'} · ${existing?.techNo} 号`}
       description={
-        isNew
-          ? '工号保存后不能改；离职的技师停用即可，不删除。'
-          : existing?.lineCount !== undefined
-            ? `${existing.lineCount} 项明细记在这位技师名下，改名字后历史明细也显示新名字。`
-            : '工号保存后不能改；改名字后历史明细也显示新名字。'
+        reinstating
+          ? `${existing?.leftOn ? `离职日期 ${existing.leftOn}。` : ''}已填入原档案。确认复职后按这里的类型、等级和可做项目重新加入名册。`
+          : isNew
+            ? '工号保存后不能改；离职的技师停用即可，不删除。'
+            : existing?.lineCount !== undefined
+              ? `${existing.lineCount} 项明细记在这位技师名下，改名字后历史明细也显示新名字。`
+              : '工号保存后不能改；改名字后历史明细也显示新名字。'
       }
       footer={
         <>
@@ -109,7 +114,7 @@ export function TechnicianDialog({
             取消
           </Button>
           <Button variant="primary" size="lg" loading={saving} disabled={!!problem} onClick={save} data-testid="technician-save">
-            保存
+            {reinstating ? '确认复职' : '保存'}
           </Button>
         </>
       }
@@ -127,7 +132,7 @@ export function TechnicianDialog({
             <Input id="t-name" value={name} maxLength={MAX_TECH_NAME} onChange={(e) => setName(e.target.value)} data-testid="technician-name" />
           </Field>
         </div>
-        {existing && existing.photoUrl !== undefined && <PhotoField key={existing.id} techId={existing.id} initial={existing.photoUrl} version={existing.photoVersion ?? 0} />}
+        {!reinstating && existing && existing.photoUrl !== undefined && <PhotoField key={existing.id} techId={existing.id} initial={existing.photoUrl} version={existing.photoVersion ?? 0} />}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="花名" htmlFor="t-nickname" hint="选填；钟房里跟在名字后面，叫号时念花名">
             <Input id="t-nickname" value={nickname} maxLength={MAX_TECH_NAME} onChange={(e) => setNickname(e.target.value)} placeholder="例如：小雅" data-testid="technician-nickname" />
@@ -193,7 +198,7 @@ export function TechnicianDialog({
         <Field label="备注" htmlFor="t-note">
           <Input id="t-note" value={note} maxLength={100} onChange={(e) => setNote(e.target.value)} placeholder="例如：擅长足疗，周二休" />
         </Field>
-        {!isNew && (
+        {!isNew && !reinstating && (
           <Field label="状态" hint={existing?.leftOn ? `离职日期 ${existing.leftOn}` : undefined}>
             <Segmented
               ariaLabel="技师状态"

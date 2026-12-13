@@ -1,8 +1,9 @@
 // 数据看板（v0.6.0）：经营总览（任选时段、环比）、会员总览、今日值班数据。只读汇总，口径与日结一致。
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { businessDateOf } from '@shared/business-date';
+import { PRICE_TIER_LABELS } from '@shared/catalog';
 import { shiftDate } from '@shared/labels';
 import { channelLabel } from '@shared/members';
 import { gradeLabel } from '@shared/membership';
@@ -20,16 +21,18 @@ import {
   type PeriodKpis,
 } from '@shared/reports';
 import type { RoomBoardStatus, RoomsReport } from '@shared/rooms';
+import { canManageTechnicianPerformance } from '@shared/technician-access';
 import { readSnapshot, type Db } from '../db';
 import { guard } from '../auth/guard';
 import { writeAudit } from '../lib/audit';
 import { toCsv, CSV_TYPE, attachment, csvReply } from '../lib/csv';
 import type { Deps } from '../lib/context';
-import { badRequest } from '../lib/errors';
+import { badRequest, forbidden } from '../lib/errors';
 import { dateSchema, parse } from '../lib/validate';
 import { loadMembershipRules } from './membership';
 import { loadSettings } from './settings';
 import { loadTechnicians, technicianReport, withoutCommission } from './technicians';
+import { technicianPerformance } from './technician-performance';
 import { settledTechnicianLines, withCommission } from './commission';
 import { storeIn } from '../lib/store-context';
 import { withReportScope } from './stores';
@@ -482,6 +485,77 @@ export function registerDashboardReportRoutes(app: FastifyInstance, deps: Deps) 
     const { from, to } = period(req.query, today);
     const report = await withReportScope(deps.sql, req, () => readSnapshot(deps.sql, (tx) => technicianReport(tx, from, to)));
     return can(req.actor, 'report.commission') ? report : withoutCommission(report);
+  });
+
+  // CRM 提成绩效只看当前门店，两条路径都在读数据前核对岗位，不沿用经营看板的跨店或导出权限。
+  const performancePeriod = async (req: FastifyRequest) => {
+    if (!canManageTechnicianPerformance(req.actor)) throw forbidden();
+    const { c, today } = await clockAndToday();
+    return { ...period(req.query, today), c };
+  };
+  app.get('/api/technician-admin/performance', { preHandler: guard() }, async (req) => {
+    const { from, to, c } = await performancePeriod(req);
+    return readSnapshot(deps.sql, (tx) => technicianPerformance(tx, from, to, c));
+  });
+  app.get('/api/technician-admin/performance.csv', { preHandler: guard() }, async (req, reply) => {
+    const { from, to, c } = await performancePeriod(req);
+    const { ids } = parse(z.object({ ids: z.string('请勾选要导出的技师').regex(/^[1-9]\d*(,[1-9]\d*)*$/, '请选择要导出的技师') }), req.query);
+    const selected = new Set(ids.split(',').map(Number));
+    const report = await readSnapshot(deps.sql, (tx) => technicianPerformance(tx, from, to, c));
+    const rows = report.rows.filter((t) => selected.has(t.id));
+    if (rows.length !== selected.size) throw badRequest('有人已不在本店名册，请刷新后重新勾选');
+    await writeAudit(deps.sql, {
+      staffId: req.actor.id,
+      action: 'export',
+      targetType: 'technician_performance',
+      targetId: `${from}~${to}`,
+      detail: { technicianIds: rows.map((t) => t.id) },
+      ip: req.ip,
+    });
+    return csvReply(
+      reply,
+      `提成绩效_${from}_${to}.csv`,
+      toCsv([
+        [
+          '开始营业日',
+          '结束营业日',
+          '工号',
+          '技师',
+          '花名',
+          '类型',
+          '等级',
+          '上钟数量',
+          '其中扩钟',
+          '已下钟',
+          '其中待结算',
+          '净结账钟数',
+          '项目金额（元）',
+          '默认提成（元）',
+          '项目单设提成（元）',
+          '点钟奖励（元）',
+          '提成合计（元）',
+        ],
+        ...rows.map((t) => [
+          from,
+          to,
+          t.techNo,
+          t.name,
+          t.nickname,
+          t.kind,
+          PRICE_TIER_LABELS[t.grade],
+          t.started,
+          t.extensions,
+          t.finished,
+          t.pending,
+          t.settled,
+          csvYuan(t.amount),
+          csvYuan(t.base),
+          csvYuan(t.itemBase),
+          csvYuan(t.bonus),
+          csvYuan(t.total),
+        ]),
+      ]),
+    );
   });
 
   // 提成明细（发工资核对用）：每条技师明细的结账单、手牌、项目、钟数、点钟 / 轮钟、金额与提成，按结账时刻的规则版本

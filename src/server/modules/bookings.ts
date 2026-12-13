@@ -22,6 +22,9 @@ import {
   DEFAULT_BOOKING_RULES,
   MAX_BOOKING_GUESTS,
   MAX_BOOKING_NOTE,
+  TECH_BOOKING_FOLLOW_UPS,
+  TECH_BOOKING_TYPES,
+  type TechnicianBooking,
   overlaps,
   plusMinutes,
   slotStartMinutes,
@@ -32,8 +35,9 @@ import {
   type BookingSlot,
   type BookingSource,
 } from '@shared/bookings';
+import { PRICE_TIERS, type PriceTier } from '@shared/catalog';
 import { normalizeTagCode, TAG_CODE_PATTERN } from '@shared/frontdesk';
-import { canServe } from '@shared/technicians';
+import { canServe, tierFor } from '@shared/technicians';
 import type { Db, Sql, Tx } from '../db';
 import { guard, guardAny } from '../auth/guard';
 import { writeAudit, type AuditAction } from '../lib/audit';
@@ -128,10 +132,14 @@ async function readBookingRows(db: Db, where: { id?: number; date?: string; memb
            b.space_id, sp.code AS space_code, sp.display_name AS space_name, b.room_type_id, rt.name AS room_type_name,
            b.starts_at, b.ends_at, b.hold_until, b.note, b.business_date::text AS business_date, st.display_name AS created_by_name, b.created_at,
            b.confirmed_at, b.arrived_at, ht.code AS arrival_tag_code, b.arrival_ref, b.cancelled_at, b.cancel_reason, b.no_show_at, b.version,
-           (SELECT s.session_no FROM technician_sessions s WHERE s.booking_id = b.id AND s.status IN ('waiting', 'serving', 'done') ORDER BY s.id DESC LIMIT 1) AS session_no,
+           b.technician_booking, b.status = 'cancelled' AND b.cancelled_by IS NULL AS auto_cancelled,
+           ts.session_no, coalesce(ts.status = 'done', false) AS service_done,
            (SELECT rs.stay_no FROM room_stays rs WHERE rs.booking_id = b.id AND rs.status <> 'cancelled' ORDER BY rs.id DESC LIMIT 1) AS stay_no,
            (SELECT h2.code FROM visits v2 JOIN hand_tags h2 ON h2.id = v2.tag_id WHERE b.member_id IS NOT NULL AND v2.member_id = b.member_id AND v2.status = 'open' LIMIT 1) AS member_open_tag
     FROM bookings b JOIN staff st ON st.id = b.created_by
+    LEFT JOIN LATERAL (
+      SELECT s.session_no, s.status FROM technician_sessions s WHERE s.booking_id = b.id AND s.status IN ('waiting', 'serving', 'done') ORDER BY s.id DESC LIMIT 1
+    ) ts ON true
     LEFT JOIN members m ON m.id = b.member_id LEFT JOIN service_items i ON i.id = b.item_id LEFT JOIN technicians t ON t.id = b.technician_id
     LEFT JOIN spaces sp ON sp.id = b.space_id LEFT JOIN room_types rt ON rt.id = b.room_type_id
     LEFT JOIN visits v ON v.id = b.arrival_visit_id LEFT JOIN hand_tags ht ON ht.id = v.tag_id
@@ -180,11 +188,13 @@ export async function getBooking(db: Db, id: number): Promise<BookingDetail> {
 export async function bookingBoard(db: Db, date: string): Promise<BookingBoard> {
   const rules = await loadBookingRules(db);
   const usageTypes = (await loadUsageRules(db)).businessTypes;
-  const [bookings, technicians, items, spaces, roomTypes] = await Promise.all([
+  const [bookings, technicians, items, spaces, roomTypes, technicianRules] = await Promise.all([
     readBookings(db, { date }),
     db<BookingBoard['technicians']>`SELECT id, tech_no, name, gender FROM technicians WHERE active AND store_id = ${currentStoreId()} ORDER BY sort_order, tech_no`,
-    db<{ id: number; name: string; category: string; durationMinutes: number | null }[]>`
-      SELECT id, name, category, duration_minutes FROM service_items WHERE active AND technician_required ORDER BY sort_order, id`,
+    db<BookingBoard['items']>`
+      SELECT i.id, i.name, coalesce(nullif(i.category, ''), '其他') AS category, coalesce(i.duration_minutes, ${rules.defaultServiceMinutes}) AS minutes,
+             coalesce((SELECT array_agg(p.tier) FROM service_item_prices p WHERE p.item_id = i.id), ARRAY['standard']) AS tiers
+      FROM service_items i WHERE i.active AND i.technician_required ORDER BY i.sort_order, i.id`,
     usageTypes.length
       ? db<BookingBoard['spaces']>`
           SELECT id, code, display_name AS name, business_type, capacity FROM spaces
@@ -193,13 +203,15 @@ export async function bookingBoard(db: Db, date: string): Promise<BookingBoard> 
     db<BookingBoard['roomTypes']>`
       SELECT rt.id, rt.name, (SELECT count(*)::int FROM rooms r WHERE r.room_type_id = rt.id AND r.active) AS rooms
       FROM room_types rt WHERE rt.active AND rt.store_id = ${currentStoreId()} ORDER BY rt.sort_order, rt.id`,
+    loadTechnicianRules(db),
   ]);
   return {
     date,
     rules,
     bookings,
     technicians: technicians.map((t) => ({ ...t, id: Number(t.id) })),
-    items: items.map((i) => ({ id: Number(i.id), name: i.name, minutes: i.durationMinutes ?? rules.defaultServiceMinutes, category: i.category || '其他' })),
+    items: items.map((i) => ({ ...i, tiers: PRICE_TIERS.filter((t) => i.tiers.includes(t)) })),
+    tierByGrade: technicianRules.tierByGrade,
     spaces: spaces.map((s) => ({ ...s, id: Number(s.id) })),
     roomTypes: roomTypes.map((r) => ({ ...r, id: Number(r.id) })),
   };
@@ -298,20 +310,28 @@ async function roomTypeBalance(db: Db, roomTypeId: number, date: string, today: 
 }
 
 interface TechnicianTarget {
-  item: { id: number; name: string; category: string; prices: { tier: 'standard' | 'professional' | 'premium' }[]; minutes: number };
+  item: { name: string; prices: { tier: PriceTier }[]; minutes: number };
   eligible: number[];
+  tierByGrade: boolean;
 }
 
 /** 预约技师：项目要是需要技师、启用的；能做这个项目的在职技师 */
-async function technicianTarget(db: Db, itemId: number, rules: BookingRules): Promise<TechnicianTarget> {
+async function technicianTarget(db: Db, itemId: number | undefined, rules: BookingRules): Promise<TechnicianTarget> {
+  const techRules = await loadTechnicianRules(db);
+  const all = [...(await loadTechnicians(db)).values()];
+  // 项目到店再定也要占时段，按后台默认时长计算。仅技师管理指定技师时允许。
+  if (!itemId)
+    return {
+      item: { name: '到店再定', minutes: rules.defaultServiceMinutes, prices: [] },
+      eligible: all.filter((t) => t.active).map((t) => t.id),
+      tierByGrade: techRules.tierByGrade,
+    };
   const items = await loadPricedItems(db, [itemId]);
   const item = items.get(itemId);
   if (!item || !item.active || !item.technicianRequired) throw unprocessable('BOOKING_ITEM', '这个项目不能预约技师：要是启用的、需要技师的项目');
   const [d] = await db<{ durationMinutes: number | null }[]>`SELECT duration_minutes FROM service_items WHERE id = ${itemId}`;
-  const techRules = await loadTechnicianRules(db);
-  const all = [...(await loadTechnicians(db)).values()];
   const eligible = all.filter((t) => t.active && canServe(t, item, techRules.tierByGrade) === null).map((t) => t.id);
-  return { item: { id: item.id, name: item.name, category: item.category, prices: item.prices, minutes: d?.durationMinutes ?? rules.defaultServiceMinutes }, eligible };
+  return { item: { name: item.name, prices: item.prices, minutes: d?.durationMinutes ?? rules.defaultServiceMinutes }, eligible, tierByGrade: techRules.tierByGrade };
 }
 
 const SlotQuery = z.object({
@@ -353,7 +373,7 @@ export async function bookingSlots(db: Db, deps: Pick<Deps, 'config'>, raw: Book
     const busy = await spaceBusy(db, q.spaceId, slots[0]!.start, slots.at(-1)!.end);
     return slots.map((s) => ({ startsAt: new Date(s.start).toISOString(), endsAt: new Date(s.end).toISOString(), free: busy.some((b) => overlaps(s.start, s.end, b.start, b.end)) ? 0 : 1 }));
   }
-  if (!q.itemId) throw badRequest('请选择项目');
+  if (!q.itemId && !q.technicianId) throw badRequest('请选择项目或技师');
   const target = await technicianTarget(db, q.itemId, rules);
   const ids = q.technicianId ? target.eligible.filter((id) => id === q.technicianId) : target.eligible;
   const slots = daySlots(q.date, rules, target.item.minutes, clock.timezone).filter((s) => s.start >= now);
@@ -379,7 +399,20 @@ const PhoneField = z
   .transform((s) => s.replace(/[\s-]/g, ''))
   .pipe(z.string().regex(/^(1\d{10})?$/, '请输入 11 位手机号'));
 
+const TechnicianBookingInput = z.object({
+  type: z.enum(TECH_BOOKING_TYPES, '请选择预约类型'),
+  followUp: z.enum(TECH_BOOKING_FOLLOW_UPS).default('confirmation'),
+  tagCode: z
+    .string()
+    .transform(normalizeTagCode)
+    .refine((v) => !v || TAG_CODE_PATTERN.test(v), '请核对手牌号')
+    .default(''),
+  tier: z.enum(PRICE_TIERS).nullable().default(null),
+  referrer: z.string().trim().max(32, '提成人最多 32 字').default(''),
+});
+
 const CreateInput = z.object({
+  technicianBooking: TechnicianBookingInput.optional(),
   clientKey: z.uuid('缺少有效的操作编号，请刷新页面后重试'),
   kind: z.enum(['technician', 'space', 'room'], '请选择预约什么'),
   source: z.enum(['front', 'phone'], '请选择来源').default('front'),
@@ -397,6 +430,7 @@ const CreateInput = z.object({
 });
 
 interface CreateArgs {
+  technicianBooking?: TechnicianBooking;
   kind: BookingKind;
   source: BookingSource;
   memberId: number | null;
@@ -453,7 +487,8 @@ async function claimSlot(tx: Tx, deps: Pick<Deps, 'config'>, a: CreateArgs, rule
     if (busy.some((b) => overlaps(start, end.getTime(), b.start, b.end))) throw conflict('BOOKING_TAKEN', `${sp.code} 这个时段已经有人约了或正在用，请换一个时段`);
     return { end, holdUntil: null, date, label: sp.code, overbooked: false };
   }
-  if (!a.itemId) throw badRequest('请选择项目');
+  if (!a.itemId && !a.technicianBooking) throw badRequest('请选择项目');
+  if (a.technicianBooking && !a.technicianId) throw badRequest('请选择技师号');
   const target = await technicianTarget(tx, a.itemId, rules);
   assertInWindow(a.startsAt, target.item.minutes, date, rules, clock.timezone, a.strictGrid);
   const end = plusMinutes(a.startsAt, target.item.minutes);
@@ -464,7 +499,11 @@ async function claimSlot(tx: Tx, deps: Pick<Deps, 'config'>, a: CreateArgs, rule
   const loose = (await unassignedBusy(tx, start, end.getTime(), excludeBookingId)).filter((b) => overlaps(start, end.getTime(), b.start, b.end)).length;
   if (a.technicianId) {
     const t = (await loadTechnicians(tx, [a.technicianId])).get(a.technicianId);
-    if (!t || !target.eligible.includes(a.technicianId)) throw unprocessable('BOOKING_TECHNICIAN', `${t ? `${t.techNo} 号 ${t.name}` : '这位技师'}不能做「${target.item.name}」或已停用`);
+    if (!t?.active || !target.eligible.includes(a.technicianId)) throw unprocessable('BOOKING_TECHNICIAN', `${t ? `${t.techNo} 号 ${t.name}` : '这位技师'}不能做「${target.item.name}」或已停用`);
+    const tier = a.technicianBooking?.tier;
+    if (tier && (!target.item.prices.some((p) => p.tier === tier) || tierFor(t, target.item, tier, target.tierByGrade) !== tier)) {
+      throw unprocessable('BOOKING_TIER', '所选等级与技师或项目不符，请重新选择');
+    }
     if (!free.includes(a.technicianId) || free.length - 1 < loose) throw conflict('BOOKING_TAKEN', `${t.techNo} 号 ${t.name} 这个时段已经有预约或在上钟，请换一个时段或技师`);
   } else if (free.length - loose < 1) {
     throw conflict('BOOKING_TAKEN', `这个时段能做「${target.item.name}」的技师都约满了，请换一个时段`);
@@ -506,15 +545,15 @@ async function createBookingTxFull(
   }
   const slot = await claimSlot(tx, deps, a, rules);
   const bookingNo = await nextDocNo(tx, 'booking', 'YY', slot.date);
-  const status = a.source === 'mp' ? 'pending' : 'confirmed';
+  const status = a.source === 'mp' || a.technicianBooking ? 'pending' : 'confirmed';
   const [row] = await tx<{ id: number }[]>`
     INSERT INTO bookings (booking_no, kind, source, status, member_id, guest_name, guest_phone, guests, item_id, technician_id, space_id, room_type_id,
-                          starts_at, ends_at, hold_until, note, business_date, created_by, created_at, client_key, request_hash, confirmed_by, confirmed_at)
+                          starts_at, ends_at, hold_until, note, business_date, created_by, created_at, client_key, request_hash, confirmed_by, confirmed_at, technician_booking)
     VALUES (${bookingNo}, ${a.kind}, ${a.source}, ${status}, ${a.memberId}, ${a.guestName}, ${a.guestPhone}, ${a.guests},
             ${a.kind === 'technician' ? (a.itemId ?? null) : null}, ${a.kind === 'technician' ? (a.technicianId ?? null) : null},
             ${a.kind === 'space' ? (a.spaceId ?? null) : null}, ${a.kind === 'room' ? (a.roomTypeId ?? null) : null},
             ${a.startsAt}, ${slot.end}, ${slot.holdUntil}, ${a.note}, ${slot.date}, ${actor.id}, ${at}, ${clientKey}, ${requestHash},
-            ${status === 'confirmed' ? actor.id : null}, ${status === 'confirmed' ? at : null})
+            ${status === 'confirmed' ? actor.id : null}, ${status === 'confirmed' ? at : null}, ${a.technicianBooking ? tx.json({ ...a.technicianBooking }) : null})
     RETURNING id`;
   const id = Number(row!.id);
   await writeAudit(tx, {
@@ -561,9 +600,14 @@ export async function changeOtaBookingTx(tx: Tx, deps: Deps, id: number, p: { ac
   await changeBookingTx(tx, deps, id, payload, ctx, randomUUID());
 }
 
-/** 前台、电话新建（「预约」页）：直接「已预约」 */
+/** 前台、电话新建直接「已预约」。技师管理登记的先待跟进、确认。 */
 export async function createBooking(deps: Deps, raw: unknown, ctx: OpContext): Promise<BookingDetail> {
   const input = parse(CreateInput, raw);
+  if (input.technicianBooking) {
+    if (input.memberId) throw badRequest('请用客人姓名和联系电话登记技师预约');
+    if (input.kind !== 'technician' || !input.technicianId) throw badRequest('请选择技师号');
+    if (!input.guestName || !input.guestPhone) throw badRequest('请填写客人姓名和联系电话');
+  }
   const { clientKey: key, ...payload } = input;
   const requestHash = hashRequest(payload);
   const run = await runIdempotent(deps, { key, opType: 'booking_create', requestHash }, async (tx) => {
@@ -577,6 +621,7 @@ export async function createBooking(deps: Deps, raw: unknown, ctx: OpContext): P
 // ───────────────────────── 确认、改时间、取消、爽约、到店 ─────────────────────────
 
 interface LockedBooking {
+  technicianBooking: TechnicianBooking | null;
   id: number;
   bookingNo: string;
   kind: BookingKind;
@@ -596,7 +641,7 @@ interface LockedBooking {
 
 async function lockBooking(tx: Tx, id: number): Promise<LockedBooking> {
   const [b] = await tx<LockedBooking[]>`
-    SELECT id, booking_no, kind, source, status, member_id, item_id, technician_id, space_id, room_type_id, starts_at, ends_at, guests, version,
+    SELECT id, booking_no, kind, source, status, member_id, item_id, technician_id, technician_booking, space_id, room_type_id, starts_at, ends_at, guests, version,
            business_date::text AS business_date
     FROM bookings WHERE id = ${id} AND store_id = ${currentStoreId()} FOR UPDATE`;
   if (!b) throw notFound('预约单不存在');
@@ -614,6 +659,7 @@ const checkVersion = (b: LockedBooking, expected: number) => {
 };
 
 const ChangeInput = z.discriminatedUnion('action', [
+  z.object({ clientKey: z.uuid(), action: z.literal('follow_up'), expectedVersion: z.number().int().positive() }),
   z.object({ clientKey: z.uuid(), action: z.literal('confirm'), expectedVersion: z.number().int().positive() }),
   z.object({
     clientKey: z.uuid(),
@@ -656,6 +702,20 @@ async function changeBookingTx(tx: Tx, deps: Deps, id: number, p: ChangePayload,
   const b = await lockBooking(tx, id);
   const audit = (action: AuditAction, detail: Record<string, unknown>) =>
     writeAudit(tx, { staffId: ctx.actor.id, action, targetType: 'booking', targetId: id, detail: { bookingNo: b.bookingNo, ...detail }, ip: ctx.ip, businessDate: b.businessDate });
+  const followUp = b.status === 'pending' ? b.technicianBooking?.followUp : undefined;
+  if (p.action === 'follow_up') {
+    checkVersion(b, p.expectedVersion);
+    if (followUp !== 'payment' && followUp !== 'acceptance') throw conflict('BOOKING_CHANGED', '这笔预约无需跟进，请刷新');
+    const next = followUp === 'payment' ? 'acceptance' : 'confirmation';
+    // 员工线下核对待办。这里只换预约的跟进环节，不生成收款或提成记录。
+    await tx`UPDATE bookings SET technician_booking = jsonb_set(technician_booking, '{followUp}', to_jsonb(${next}::text)), version = version + 1 WHERE id = ${id}`;
+    await audit('booking_follow_up', { from: followUp, to: next });
+    return;
+  }
+  if ((p.action === 'confirm' || p.action === 'arrive') && (followUp === 'payment' || followUp === 'acceptance')) {
+    throw conflict('BOOKING_FOLLOW_UP', '请先核对支付或接单，再确认到店');
+  }
+  if (p.action === 'arrive' && followUp === 'confirmation') throw conflict('BOOKING_FOLLOW_UP', '请先与客人确认预约，再登记到店');
   if (p.action === 'confirm') {
     checkVersion(b, p.expectedVersion);
     if (b.status !== 'pending') throw conflict('BOOKING_CLOSED', `预约 ${b.bookingNo} 不是待确认的，请刷新`);
@@ -681,6 +741,7 @@ async function changeBookingTx(tx: Tx, deps: Deps, id: number, p: ChangePayload,
         guestPhone: '',
         guests: b.guests,
         itemId: b.itemId ?? undefined,
+        technicianBooking: b.technicianBooking ?? undefined,
         technicianId,
         spaceId: b.spaceId ?? undefined,
         roomTypeId: b.roomTypeId ?? undefined,

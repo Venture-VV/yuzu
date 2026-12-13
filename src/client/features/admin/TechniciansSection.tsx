@@ -17,6 +17,7 @@ import { useToast } from '../../components/Toast';
 import { Badge, Button, Card, Notice, PendingBadge, SectionTitle, Segmented, Select, Skeleton } from '../../components/ui';
 import { AdminPage, PriceSheetLink } from './AdminShell';
 import { SubPane } from '../../components/SubNav';
+import { ShiftEndRule } from '../technicians/ShiftEndRule';
 import { TechnicianDialog } from '../technicians/TechnicianDialog';
 
 const adminKey = ['admin', 'technicians'] as const;
@@ -36,6 +37,7 @@ export function TechniciansSection() {
       <SubPane tab="rules" className="space-y-5">
         <RulesCard />
         <ClockroomRulesCard />
+        <ShiftEndRule />
         {(can('settings.manage') || can('report.commission')) && <CommissionCard />}
       </SubPane>
       <SubPane tab="roster">

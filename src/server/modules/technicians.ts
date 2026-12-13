@@ -31,6 +31,7 @@ import { idParam, parse } from '../lib/validate';
 import { businessDate } from './frontdesk/common';
 import { settledTechnicianLines, withCommission } from './commission';
 import { loadClockroomRules } from './clockroom';
+import { statusMap } from './clockroom-status';
 import { saveRuleSetting } from '../lib/rule-settings';
 import { settingRow } from '../lib/store-settings';
 import { currentStoreId, storeIn } from '../lib/store-context';
@@ -64,13 +65,15 @@ export async function loadTechnicians(db: Db, ids?: number[]): Promise<Map<numbe
 /** 前台选技师：在职技师与今日（当前营业日）已上的钟数 */
 export async function frontdeskTechnicians(db: Db, deps: Deps): Promise<FrontdeskTechnicians> {
   const rules = await loadTechnicianRules(db);
-  const today = await businessDate(db, deps, new Date());
+  const at = new Date();
+  const today = await businessDate(db, deps, at);
   const technicians = await db<FrontdeskTechnicians['technicians']>`
     SELECT ${TECH_COLUMNS(db)},
            coalesce((SELECT sum(l.quantity) FROM bill_lines l
                      WHERE l.technician_id = t.id AND l.status = 'active' AND l.business_date = ${today}), 0)::int AS today_clocks
     FROM technicians t WHERE t.active AND t.store_id = ${currentStoreId()} ORDER BY ${ORDER(db)}`;
-  return { rules, technicians };
+  const statuses = await statusMap(db, today, deps.config.timezone, at);
+  return { rules, technicians: technicians.filter((t) => !statuses.get(t.id)?.ended) };
 }
 
 export async function technicianAdmin(db: Db): Promise<TechnicianAdmin> {
@@ -261,10 +264,13 @@ export function registerTechnicianRoutes(app: FastifyInstance, deps: Deps) {
 
   app.put('/api/admin/technicians/:id', { preHandler: guard('technician.manage') }, async (req) => {
     const { id } = parse(idParam, req.params);
-    const t = parse(TechnicianInput, req.body);
+    const { expectedLeftOn, ...t } = parse(TechnicianInput.extend({ expectedLeftOn: z.string().regex(ISO_DATE).nullable().optional() }), req.body);
     await sql.begin(async (tx) => {
       const [before] = await tx<Technician[]>`SELECT ${TECH_COLUMNS(tx)} FROM technicians t WHERE t.id = ${id} AND t.store_id = ${currentStoreId()} FOR UPDATE`;
       if (!before) throw notFound('技师不存在');
+      if (expectedLeftOn !== undefined && (!t.active || before.active || before.leftOn !== expectedLeftOn)) {
+        throw conflict('TECHNICIAN_ARCHIVE_CHANGED', '离职状态已变，请刷新名册后核对');
+      }
       await assertKind(tx, t.kind, before.kind);
       // 8.1.15：停用（离职）记下离职日期（没记过的记当前营业日），重新启用清掉；花名、类型、入职日期没带的不动
       const leftOn = t.active ? null : (before.leftOn ?? (await businessDate(tx, deps, new Date())));
@@ -292,9 +298,10 @@ export function registerTechnicianRoutes(app: FastifyInstance, deps: Deps) {
             nickname: before.nickname,
             kind: before.kind,
             hiredOn: before.hiredOn,
+            leftOn: before.leftOn,
           },
-          after: { ...t, ...extra },
-          summary: `修改技师 ${describeTechnician({ ...t, techNo: before.techNo })}`,
+          after: { ...t, ...extra, leftOn },
+          summary: `${before.active === t.active ? '修改技师' : t.active ? '技师复职' : '技师离职'} ${describeTechnician({ ...t, techNo: before.techNo })}`,
         },
         ip: req.ip,
       });

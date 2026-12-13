@@ -3,6 +3,7 @@
 // 待清 → 清洁完成；维修 → 恢复、改维修信息。没有权限的按钮是灰的（写明要哪项权限）。客房不在这里：点客房卡片打开的是客房原来的对话框。
 // 房间动作带操作编号（8.1.16）：这间房上有一笔「结果待确认」时顶上写明、能查回 / 原样重提 / 确认作废，同一类的动作先锁住。
 
+import { useClockUndo } from './useClockUndo';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { CalendarClock, CircleCheck, DoorOpen, History, Link2, Play, Plus, Shuffle, Sparkles, Square, Timer, Unlink, UserPlus, Wrench } from 'lucide-react';
@@ -44,7 +45,7 @@ const EVENT_TONE: Partial<Record<RoomEventKind, 'pine' | 'lake' | 'yuzu' | 'clay
 };
 
 /** 一张钟单：技师、项目、计时与金额；上钟、下钟、续钟 */
-function SessionRow({
+export function SessionRow({
   s,
   now,
   canDispatch,
@@ -61,13 +62,14 @@ function SessionRow({
   onClock: (action: 'start' | 'finish') => void;
   onExtend: () => void;
 }) {
+  const finish = useClockUndo();
   const left = s.plannedEnd ? Math.ceil((new Date(s.plannedEnd).getTime() - now) / 60_000) : null;
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5" data-testid={`rc-session-${s.sessionNo}`}>
       <span className="min-w-0 flex-1 basis-48">
         <span className="block text-[14px] font-bold text-ink">
           {s.techNo} 号 {s.techName} · {s.itemName}
-          {s.clocks > 1 && <span className="ml-1 text-[12.5px] font-semibold text-ink-3">（加钟 {s.clocks - 1} 次）</span>}
+          {s.clocks > 1 && <span className="ml-1 text-[12.5px] font-semibold text-ink-3">（共 {s.clocks} 钟）</span>}
           <span className="ml-1 text-[12.5px] font-normal text-ink-3">· 共 {s.minutes} 分钟</span>
         </span>
         <span className="block text-[12.5px] text-ink-3">
@@ -91,17 +93,54 @@ function SessionRow({
         )}
         {s.status === 'serving' && (
           <>
-            <Button size="sm" variant="secondary" icon={<Plus className="size-3.5" />} disabled={!canPost || busy} onClick={onExtend} data-testid={`rc-extend-${s.sessionNo}`}>
+            <Button size="sm" variant="secondary" icon={<Plus className="size-3.5" />} disabled={!canPost || busy || !!finish.seconds} onClick={onExtend} data-testid={`rc-extend-${s.sessionNo}`}>
               加钟
             </Button>
-            <Button size="sm" variant="secondary" icon={<Square className="size-3.5" />} disabled={!canDispatch || busy} onClick={() => onClock('finish')} data-testid={`rc-finish-${s.sessionNo}`}>
-              下钟
-            </Button>
+            {finish.seconds ? (
+              <Button variant="accent" onClick={finish.undo} data-testid="undo-finish">
+                撤销下钟（{finish.seconds} 秒）
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Square className="size-3.5" />}
+                disabled={!canDispatch || busy}
+                onClick={() => finish.defer(() => onClock('finish'))}
+                data-testid={`rc-finish-${s.sessionNo}`}
+              >
+                下钟
+              </Button>
+            )}
           </>
         )}
       </span>
     </li>
   );
+}
+
+export function useRoomClock(room: RoomCard) {
+  const [clockBusy, setClockBusy] = useState(false);
+  const [clockError, setClockError] = useState<string | null>(null);
+  const toast = useToast();
+  const refresh = useRefreshRoomCenter();
+  const label = spaceLabel(room.code, room.name);
+  // 上钟、下钟走钟房原来的接口（钟房日志、技师排位都照旧）
+  const clock = async (s: RoomSessionView, action: 'start' | 'finish') => {
+    setClockBusy(true);
+    setClockError(null);
+    try {
+      await api.post(`/api/clockroom/sessions/${s.id}/${action}`, action === 'finish' ? { spaceId: room.spaceId, clocks: s.clocks, minutes: s.minutes } : undefined);
+      toast({ tone: 'success', title: `${s.techNo} 号${action === 'start' ? '上钟' : '下钟'}`, body: `${label} · ${s.itemName}` });
+    } catch (e) {
+      setClockError(errorMessage(e));
+    } finally {
+      setClockBusy(false);
+      refresh();
+    }
+  };
+
+  return { clock, clockBusy, clockError };
 }
 
 function HistoryList({ spaceId }: { spaceId: number }) {
@@ -149,11 +188,9 @@ export function RoomDialog({
   const can = useCan();
   const toast = useToast();
   const navigate = useNavigate();
-  const refresh = useRefreshRoomCenter();
   const stateAct = useRoomAction(room, 'space_state');
   const dispatchAct = useRoomAction(room, 'space_dispatch');
-  const [clockBusy, setClockBusy] = useState(false);
-  const [clockError, setClockError] = useState<string | null>(null);
+  const { clock, clockBusy, clockError } = useRoomClock(room);
   const canDispatch = can('technician.dispatch');
   const canPost = canDispatch && can('frontdesk.operate');
   const canHousekeep = can('room.housekeep');
@@ -162,20 +199,6 @@ export function RoomDialog({
   const registered = room.guests.some((g) => g.registrationId !== null);
   const lobby = isLobbyBusinessType(room.businessType);
 
-  // 上钟、下钟走钟房原来的接口（钟房日志、技师排位都照旧）
-  const clock = async (s: RoomSessionView, action: 'start' | 'finish') => {
-    setClockBusy(true);
-    setClockError(null);
-    try {
-      await api.post(`/api/clockroom/sessions/${s.id}/${action}`);
-      toast({ tone: 'success', title: `${s.techNo} 号${action === 'start' ? '上钟' : '下钟'}`, body: `${label} · ${s.itemName}` });
-    } catch (e) {
-      setClockError(errorMessage(e));
-    } finally {
-      setClockBusy(false);
-      refresh();
-    }
-  };
   /** 清洁完成（改房态那一类）、拆并（调度那一类）：不用另填什么，点了就提交 */
   const cleaned = async () => {
     if (await stateAct.run('cleaned', { expectedVersion: room.version }, `清洁完成 ${room.code}`)) toast({ tone: 'success', title: `${room.code} 清洁完成，可以用了` });
@@ -285,7 +308,7 @@ export function RoomDialog({
             <ul className="mt-1 divide-y divide-line/70">
               {g.sessions.map((s) => (
                 <SessionRow
-                  key={s.id}
+                  key={[room.spaceId, s.id, s.clocks, s.minutes, s.status].join('-')}
                   s={s}
                   now={now}
                   canDispatch={canDispatch}

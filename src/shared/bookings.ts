@@ -4,6 +4,8 @@
 //   · 到店：先接待开手牌，再在预约看板点「到店」——派对房直接开使用单，技师的去派钟，客房的去开房；
 //   · 不收订金、不动钱（MP36）；爽约按规则记（MP37）。
 
+import type { PriceTier } from './catalog';
+
 export const BOOKING_KINDS = ['technician', 'space', 'room'] as const;
 export type BookingKind = (typeof BOOKING_KINDS)[number];
 export const BOOKING_KIND_LABELS: Record<BookingKind, string> = { technician: '技师', space: '派对房等', room: '客房' };
@@ -73,6 +75,36 @@ export const DEFAULT_BOOKING_RULES: BookingRules = {
 export const MAX_BOOKING_NOTE = 100;
 export const MAX_BOOKING_GUESTS = 99;
 
+export const TECH_BOOKING_TYPES = ['in_store', 'outside', 'invitation'] as const;
+export const TECH_BOOKING_TYPE_LABELS = { in_store: '到店', outside: '店外', invitation: '技师邀约' } as const;
+export const TECH_BOOKING_FOLLOW_UPS = ['payment', 'acceptance', 'confirmation'] as const;
+export const TECH_BOOKING_STATUS_LABELS = {
+  payment: '待支付',
+  acceptance: '待接单',
+  confirmation: '待确认',
+  ready: '待使用',
+  completed: '已完成',
+  expired: '已超时',
+  cancelled: '已取消',
+} as const;
+
+/** 只在技师管理登记，手牌、提成人仅作预约备注。到店、派钟、计费仍由前台核对。 */
+export interface TechnicianBooking {
+  type: (typeof TECH_BOOKING_TYPES)[number];
+  followUp: (typeof TECH_BOOKING_FOLLOW_UPS)[number];
+  tagCode: string;
+  tier: PriceTier | null;
+  referrer: string;
+}
+
+/** 跟进状态只在确认前有效。到店还没下钟的不算完成，人工取消与超时分开。 */
+export function technicianBookingStatus(b: Pick<BookingDetail, 'status' | 'technicianBooking' | 'serviceDone' | 'autoCancelled'>): keyof typeof TECH_BOOKING_STATUS_LABELS {
+  if (b.status === 'pending') return b.technicianBooking?.followUp ?? 'confirmation';
+  if (b.status === 'no_show' || b.autoCancelled) return 'expired';
+  if (b.status === 'cancelled') return 'cancelled';
+  return b.serviceDone ? 'completed' : 'ready';
+}
+
 /** 一张预约单（前台看板用；小程序看自己的用 MpBooking，不带门店内部信息） */
 export interface BookingDetail {
   id: number;
@@ -89,6 +121,9 @@ export interface BookingDetail {
   itemName: string | null;
   technicianId: number | null;
   technicianText: string | null;
+  technicianBooking: TechnicianBooking | null;
+  serviceDone: boolean;
+  autoCancelled: boolean;
   spaceId: number | null;
   spaceCode: string | null;
   spaceName: string | null;
@@ -126,7 +161,8 @@ export interface BookingBoard {
   technicians: { id: number; techNo: string; name: string; gender: 'male' | 'female' }[];
   /** 需要技师的项目 */
   /** category：新建预约里按分类分组、搜索（店主 2026-11-14 的需求 6） */
-  items: { id: number; name: string; minutes: number; category: string }[];
+  items: { id: number; name: string; minutes: number; category: string; tiers: PriceTier[] }[];
+  tierByGrade: boolean;
   /** 开单即占用的房间 */
   spaces: { id: number; code: string; name: string; businessType: string; capacity: number | null }[];
   roomTypes: { id: number; name: string; rooms: number }[];
