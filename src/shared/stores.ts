@@ -2,6 +2,7 @@
 
 export const DEFAULT_STORE_ID = 1;
 export const DEFAULT_ENTITY_ID = 1;
+export const SHIFT_END_KEY = 'technician_shift_end_rule';
 
 /**
  * 按店的设置键（第 4 节）：第二家店改了存 store_settings，本店照旧用 settings；门店名取门店档案。
@@ -23,6 +24,7 @@ export const STORE_SCOPED_SETTING_KEYS = [
   'usage_rules',
   'technician_rules',
   'clockroom_rules',
+  SHIFT_END_KEY,
   'location_rules',
   'guide_rules',
   'stock_usage_rules',

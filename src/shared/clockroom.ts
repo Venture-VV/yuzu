@@ -103,6 +103,10 @@ export const EVENT_KIND_LABELS: Record<ClockEventKind, string> = {
 /** 钟房看板上的技师 */
 export interface BoardTechnician extends Technician {
   state: TechState;
+  /** 本班已结束，尚有钟单的只继续原服务。 */
+  shiftEnded?: boolean;
+  /** 下钟时已进入新班次，保留上牌直到手动下牌。 */
+  retainedOnDuty?: boolean;
   /** 在岗技师在轮钟队列里的位置（1 起）；休息、未上牌为 null */
   position: number | null;
   /** 在钟上（上钟中）或已派了钟（待上钟） */
@@ -113,7 +117,7 @@ export interface BoardTechnician extends Technician {
   rejectStreak: number;
   /** 组别的名字（8.1.15）；没分组为 null */
   groupName: string | null;
-  /** 今天排的班（8.1.15，技师管理的排班表）；没排、排休为 null */
+  /** 今天排的班（已上牌且跨营业日的显示实际当班）；没排、排休为 null */
   shiftToday: Pick<TechShift, 'id' | 'name' | 'startMinute' | 'endMinute'> | null;
   /** 今天排休：「全部上牌」跳过，要上可以单独点 */
   restToday: boolean;

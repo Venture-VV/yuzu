@@ -1,3 +1,4 @@
+import { startShiftEndTimer } from './modules/technician-shift-end';
 import { buildApp } from './app';
 import { purgeExpiredSessions } from './auth/session';
 import { ensureInitialOwner } from './bootstrap';
@@ -62,6 +63,7 @@ async function main() {
 
   // 每分钟的自动任务（赠金到期、会员到期处理、权益发放、生日礼、预约、会员挑战、次卡过期，见 jobs.ts）：
   // 启动时先跑一次，之后每分钟一次；生日礼每 10 分钟查一次
+  const stopShiftEnd = startShiftEndTimer({ sql, config }, (err) => app.log.error({ err }, '班次结束自动下牌失败，下一分钟重试'));
   let lastBirthday = 0;
   const jobLog: JobLog = { info: (msg) => app.log.info(msg), error: (msg, err) => app.log.error({ err }, msg) };
   const sweep = async () => {
@@ -107,6 +109,7 @@ async function main() {
     }, 10_000);
     force.unref();
     try {
+      stopShiftEnd();
       clearInterval(sweeper);
       clearInterval(deviceTimer);
       await app.close();

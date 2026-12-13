@@ -43,7 +43,7 @@ export const DUAL_LABELS: Record<PriceTier, string> = { standard: '标准价', p
 export const foundPosted = (found: { found: true } | { found: false }): true | null => (found.found && 'visit' in found ? true : null);
 
 /** 能派钟的技师：在职、没停牌、当天在岗或休息（休假、未上牌的不列） */
-const dispatchable = (t: BoardTechnician) => t.active && !t.suspendedAt && (t.state === 'on' || t.state === 'rest');
+const dispatchable = (t: BoardTechnician) => t.active && !t.shiftEnded && !t.suspendedAt && (t.state === 'on' || t.state === 'rest');
 const byTechNo = (a: BoardTechnician, b: BoardTechnician) => Number(a.techNo) - Number(b.techNo) || a.techNo.localeCompare(b.techNo);
 const BACKDATE_CHOICES = [5, 10, 15, 20, 30];
 
@@ -122,11 +122,11 @@ export function RegisterDialog({
     return dual && byGrade && pickedTier && t.grade !== pickedTier ? `是${gradeLabel(t.grade)}，做不了${DUAL_LABELS[pickedTier]}` : null;
   };
   // 轮钟：在岗、空闲、能做这个项目的技师按排位，第一位就是该派的；点钟：上了牌的都能点（在钟上的要等钟）
-  const queue = (board?.technicians ?? []).filter((t) => t.state === 'on' && !t.busy && !t.suspendedAt && !cant(t)).sort((a, b) => a.position! - b.position!);
+  const queue = (board?.technicians ?? []).filter((t) => t.position !== null && !t.busy && !t.suspendedAt && !cant(t)).sort((a, b) => a.position! - b.position!);
   const list = mode === 'rotation' ? queue : (board?.technicians ?? []).filter(dispatchable).sort(byTechNo);
   const first = queue[0] ?? null;
   // 轮钟没选过就是队列里的第一位
-  const tech = list.find((t) => t.id === technicianId) ?? (mode === 'rotation' ? first : null);
+  const tech = list.find((t) => t.id === technicianId && !t.shiftEnded) ?? (mode === 'rotation' ? first : null);
   const skipping = mode === 'rotation' && !!tech && !!first && tech.id !== first.id;
   const chosenTier: PriceTier | null = item ? (pickedTier ?? (tech && rules ? tierFor(tech, item, tier ?? item.prices[0]!.tier, rules.tierByGrade) : (tier ?? item.prices[0]!.tier))) : null;
   const unit = item && chosenTier ? tierPrice(item.prices, chosenTier) : null;

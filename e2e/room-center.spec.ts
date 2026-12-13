@@ -220,6 +220,38 @@ test.describe('8.1.16 房态中心', () => {
       await expect(room2).toHaveAttribute('data-status', 'in_use');
       const session = (await cardOf(page, SPA2)).guests[0]!.sessions[0]!;
 
+      // 另一台包房电脑的呼叫不等十秒轮询，康美养生接收端刷新后依然需要人工关闭。
+      const terminal = await page.context().newPage();
+      try {
+        await terminal.goto('/crm/room-center');
+        await terminal.getByTestId(`rc-open-${SPA2}`).click();
+        await terminal.getByTestId('room-terminal-link').click();
+        await expect(terminal.getByTestId('room-terminal')).toBeVisible();
+        await page.getByRole('tab', { name: /康美养生/ }).click();
+        const alert = page.getByTestId(`room-call-${SPA2}`);
+        await terminal.getByTestId('room-call').click();
+        await expect(alert).toContainText(`${SPA2}房呼叫服务顾问`, { timeout: 2000 });
+        await page.reload();
+        await expect(alert).toBeVisible();
+        await terminal.getByTestId(`rc-extend-${session.sessionNo}`).click();
+        await terminal.getByTestId(`rc-extend-item-${ITEM.name}`).click();
+        await terminal.getByTestId('rc-extend-submit').click();
+        await terminal.getByTestId('undo-extend').click();
+        await terminal.getByRole('button', { name: '取消', exact: true }).click();
+        const finish = terminal.getByTestId(`rc-finish-${session.sessionNo}`);
+        await finish.click();
+        await terminal.getByTestId('undo-finish').click();
+        await expect(finish).toBeEnabled();
+        await expect(alert).toBeVisible();
+        await alert.getByRole('button').click();
+        await expect(alert).toBeHidden();
+        const unchanged = (await cardOf(page, SPA2)).guests[0]!.sessions[0]!;
+        expect(unchanged).toMatchObject({ status: 'serving', clocks: 1, amount: ITEM.price });
+      } finally {
+        await terminal.close();
+      }
+      await page.getByTestId(`rc-tab-${spaKey}`).click();
+
       // ④ 下钟、退房：先看结账预览（这次登记的明细、手牌账单没结），确认客人带手牌继续在店；退了转待清
       await page.getByTestId(`rc-detail-${SPA2}`).click();
       await page.getByTestId('rc-room-dialog').getByTestId(`rc-finish-${session.sessionNo}`).click();

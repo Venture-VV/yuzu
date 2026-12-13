@@ -60,6 +60,8 @@ import { DEFAULT_APPROVAL_RULES, DEFAULT_APPROVAL_THRESHOLD_CENTS, DEFAULT_URGEN
 import { DEFAULT_SETTINGS, loadSettings, SETTINGS_KEYS } from './settings';
 import { loadTechnicianRules } from './technicians';
 import { loadClockroomRules } from './clockroom';
+import { SHIFT_END_KEY } from '@shared/stores';
+import { shiftEndRule } from './clockroom-status';
 import { loadPurchaseRules } from './inventory/purchase-rules';
 import { DEFAULT_AUTO_REPLENISH, loadAutoReplenish } from './inventory/auto-replenish';
 import { loadStockUsageRules } from './stock-usage';
@@ -529,6 +531,21 @@ export async function ruleCatalog(db: Db): Promise<RuleEntry[]> {
   // ── 钟房与提成（v0.7.1）──
   const cr = await loadClockroomRules(db);
   const crd = DEFAULT_CLOCKROOM_RULES;
+  const shiftEnd = await shiftEndRule(db);
+  add({
+    key: SHIFT_END_KEY,
+    group: 'technicians',
+    label: '班次结束自动下牌',
+    value: onOff(shiftEnd.enabled, '开启', '关闭'),
+    defaultValue: '关闭',
+    hint: '到点有钟时等最后一单下钟，跨入下一班次则手动下牌。店长或保健部高级管理员可在技师班次中配置。',
+    pending: false,
+    section: 'technicians',
+    tab: 'rules',
+    current: shiftEnd.enabled,
+    dflt: false,
+    metaKey: SHIFT_END_KEY,
+  });
   const rejectText = (r: typeof cr) => `${r.rejectKeepsPlace ? '回到原位' : '不回原位'}${r.rejectEndAfter ? `，连续 ${r.rejectEndAfter} 次排到队尾` : ''}`;
   add({
     key: 'clockroom_rules.afterRotation',
@@ -1411,6 +1428,7 @@ function describeChange(action: string, detail: Record<string, unknown>): string
       if (detail.key === 'role_permissions') return '调整了岗位权限';
       if (detail.key === 'technician_rules') return '修改了技师规则';
       if (detail.key === 'technician_kinds') return '修改了技师类型的清单';
+      if (detail.key === SHIFT_END_KEY) return '修改了班次结束自动下牌规则';
       if (detail.key === 'clockroom_rules') return '修改了钟房与轮钟规则';
       if (detail.key === 'commission_rules') return '修改了技师提成规则';
       if (detail.key === 'dining_rules') return '修改了餐饮规则';
