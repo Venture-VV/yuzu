@@ -12,9 +12,8 @@
 //   import-hand-tags <清单.csv> | --store-list [--apply] [--deactivate-missing]
 //                                         按清单导入手牌池（真实业务数据，默认只预览，加 --apply 才写入）；
 //                                         --store-list 使用店主 2026-10-27 的 747 个真实柜号；--deactivate-missing 同时停用清单外的空闲手牌
-//   import-price-list <价目表.csv> | --tangqi [--apply] [--deactivate-missing]
-//                                         按价目表导入消费项目与多档价格（真实业务数据，默认只预览，加 --apply 才写入）；
-//                                         --tangqi 使用店主 2026-10-27 的汤崎价目表；--deactivate-missing 同时停用清单外的项目
+//   price-audit [--apply]                  8.1.34 价目核对：收银项目与全品类价目表对不上、看着奇怪的地方（默认只读；--apply 停用门票项目、
+//                                         与已对接项目同名的、没有价格的三类，不删；docs/PRICE_V8134.md）
 //   import-opening <余额.csv> --operator <店主账号> [--control 人数,本金,赠金,累计充值] [--exclude <排除清单.csv>]
 //                  [--source EBC] [--note 备注] [--apply]
 //                                         导入旧系统（EBC）会员余额作为期初（真实业务数据，默认只预览，加 --apply 才写入）；
@@ -74,7 +73,6 @@ import { businessDateOf, ISO_DATE } from '@shared/business-date';
 import { ZONE_LABELS } from '@shared/frontdesk';
 import { parseHandTagCsv } from '@shared/hand-tag-import';
 import { formatYuan, parseYuan } from '@shared/money';
-import { parsePriceListCsv } from '@shared/price-list-import';
 import { decodeImportFile, encodingNote } from '@shared/text-decode';
 import { DEFAULT_BRIDGE_PORT } from '@shared/devices';
 import { decodePrintedText } from './devices/escpos';
@@ -98,9 +96,8 @@ import { seedLegacyDemo } from './seed-legacy';
 import { applyLegacyImport, fileMeta, LegacyParseError, parseLegacyWorkbook, previewLegacyImport, voidLegacyImport } from './modules/legacy';
 import { legacySampleFiles } from './modules/legacy/samples';
 import { LEGACY_SOURCE_LABELS, type LegacyAudit } from '@shared/legacy';
+import { priceAudit } from './modules/price-catalog/audit';
 import { STORE_HAND_TAGS_CSV } from './demo/hand-tags-2026-10-27';
-import { TANGQI_PRICE_LIST_CSV } from './demo/price-list-tangqi-2026-10-27';
-import { importPriceList } from './modules/catalog';
 import { importHandTags } from './modules/frontdesk/tags';
 import { applyOpeningImport, previewOpeningImport } from './modules/opening';
 import { importMemberHistory, previewMemberHistory } from './modules/member-history';
@@ -473,22 +470,30 @@ async function main() {
         console.log(apply ? '✓ 已导入。' : '以上为预览，没有写入。确认无误后加 --apply 执行导入。');
         break;
       }
-      case 'import-price-list': {
-        const tangqi = args.includes('--tangqi');
-        const file = args.find((a) => !a.startsWith('--'));
-        if (!tangqi && !file) throw new Error('用法：import-price-list <价目表.csv> | --tangqi [--apply] [--deactivate-missing]');
+      case 'price-audit': {
+        // 8.1.34 价目核对（docs/PRICE_V8134.md）：默认只读；--apply 停用三类明显多余的收银项目（门票项目、与已对接项目同名的、没有价格的）
         await prepareDb(sql, config);
-        const parsed = parsePriceListCsv(tangqi ? TANGQI_PRICE_LIST_CSV : await readImportFile(file!));
-        if (parsed.errors.length) {
-          for (const e of parsed.errors.slice(0, 20)) console.log(`✗ 第 ${e.line} 行：${e.message}`);
-          throw new Error(`价目表有 ${parsed.errors.length} 处需要修改，未导入`);
-        }
         const apply = args.includes('--apply');
-        const report = await importPriceList(sql, { rows: parsed.rows, deactivateMissing: args.includes('--deactivate-missing'), dryRun: !apply }, { staffId: null, via: 'cli' });
-        console.log(`价目表共 ${report.total} 个项目：`);
-        for (const g of report.groups) console.log(`  ${g.category}：${g.count}`);
-        console.log(`新建 ${report.created} · 更新 ${report.updated} · 未变 ${report.unchanged} · 停用清单外 ${report.deactivated}`);
-        console.log(apply ? '✓ 已导入。' : '以上为预览，没有写入。确认无误后加 --apply 执行导入。');
+        const r = await priceAudit(sql, { apply, staffId: null });
+        const list = (title: string, rows: { id: number; name: string; category: string; lastSoldAt: string | null }[]) => {
+          console.log(`${title}：${rows.length}`);
+          for (const i of rows.slice(0, 200)) console.log(`  #${i.id} ${i.name}（${i.category || '无分类'}）${i.lastSoldAt ? ` 最近开单 ${String(i.lastSoldAt).slice(0, 10)}` : ' 没开过单'}`);
+          if (rows.length > 200) console.log(`  ……另有 ${rows.length - 200} 个`);
+        };
+        console.log(r.activeSet ? `生效中的价目表：「${r.activeSet.title}」（#${r.activeSet.id}）` : '✗ 还没有生效的全品类价目表：先在后台导入并切换生效，再核对');
+        console.log(`在售收银项目 ${r.totals.activeItems} 个：对接了价目表 ${r.totals.linked}，没对接 ${r.totals.unlinked}`);
+        console.log('— 以下三类 --apply 会停用（不删；开单即占用规则在用的不动）—');
+        list('价目表以前建的门票 / 夜间票项目', r.ticketItems);
+        list('没对接、和已对接的在售项目同名', r.duplicates);
+        list('一档价格都没有', r.noPrice);
+        console.log('— 以下只列出，由店主、店总在后台决定 —');
+        list('在售、没对接价目表（价目表管不到的房费、开台费可以留着）', r.unlinked);
+        list('对接了的双价项目还留着「标准」档（下次切换生效会去掉）', r.standardOnDual);
+        list('价目表里在用、收银项目却停用了', r.linkedButInactive);
+        console.log(`门票票种与价目表：${r.ticketTypeMismatch.length ? '' : '一致'}`);
+        for (const m of r.ticketTypeMismatch) console.log(`  ✗ ${m}`);
+        if (r.protectedIds.length) console.log(`开单即占用规则在用的项目（不停用）：${r.protectedIds.map((x) => `#${x}`).join('、')}`);
+        console.log(apply ? `✓ 已停用 ${r.deactivated} 个，记了审计。` : '以上为核对结果，没有写入。确认上面三类都该停用后加 --apply。');
         break;
       }
       case 'import-opening': {
@@ -836,7 +841,7 @@ async function main() {
       }
       default:
         console.log(
-          '可用命令：migrate | create-owner <账号> | reset-password <账号> | seed-demo [--force] | seed-inventory-demo | seed-frontdesk-demo [--previous-day] | seed-billing-demo [--previous-day] | seed-legacy-demo | demo-prepare [--previous-day] | demo-check | demo-reset --confirm <数据库名> | import-hand-tags | import-price-list | import-opening | check | fingerprint | backup | backup-loop | verify-backup | daily-recon | balance-changes | floorplan-convert | floorplan-sample | import-devices | device-selftest | device-printer-mock | device-bridge-mock | membership-daily | import-benefits | import-count-cards',
+          '可用命令：migrate | create-owner <账号> | reset-password <账号> | seed-demo [--force] | seed-inventory-demo | seed-frontdesk-demo [--previous-day] | seed-billing-demo [--previous-day] | seed-legacy-demo | demo-prepare [--previous-day] | demo-check | demo-reset --confirm <数据库名> | import-hand-tags | price-audit [--apply] | import-opening | check | fingerprint | backup | backup-loop | verify-backup | daily-recon | balance-changes | floorplan-convert | floorplan-sample | import-devices | device-selftest | device-printer-mock | device-bridge-mock | membership-daily | import-benefits | import-count-cards',
         );
         process.exitCode = command ? 1 : 0;
     }
